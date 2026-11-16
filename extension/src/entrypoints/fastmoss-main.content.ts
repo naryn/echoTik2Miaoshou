@@ -50,6 +50,15 @@ function isInteresting(url: string): boolean {
 }
 
 /**
+ * 判断 URL 是否属于商品详情页的深度验证接口（销量曲线 / 达人分布 / 评论 / 采纳）。
+ * 这类接口会保留完整响应体（fullBody），供选品模块的深度验证信号解析使用。
+ */
+function isDetailUrl(url: string): boolean {
+  if (/\.(png|jpg|jpeg|webp|gif|svg|css|woff2?|ttf|ico)(\?|$)/i.test(url)) return false;
+  return /detail|trend|curve|author|creator|affiliate|comment|review|aweme/i.test(url);
+}
+
+/**
  * 读取响应 JSON 的顶层字段名（用于诊断结构，不保留完整响应）
  * @param data 解析后的响应
  */
@@ -271,6 +280,7 @@ function installHooks(): void {
             body: bodyText,
             headers,
             topKeys: topKeysOf(data),
+            fullBody: isDetailUrl(abs) ? data : undefined,
             status: res.status,
             at: new Date().toISOString(),
           });
@@ -326,6 +336,7 @@ function installHooks(): void {
             body: typeof body === 'string' ? body : undefined,
             headers: Object.keys(meta.headers).length ? meta.headers : undefined,
             topKeys: topKeysOf(data),
+            fullBody: isDetailUrl(meta.url) ? data : undefined,
             status: this.status,
             at: new Date().toISOString(),
           });
@@ -366,7 +377,13 @@ async function replay(req: FastMossBridgeRequest): Promise<void> {
       if (!target.searchParams.has('cnonce')) target.searchParams.set('cnonce', String(Math.floor(10_000_000 + Math.random() * 90_000_000)));
     }
     const serializedBody = req.body === undefined ? undefined : JSON.stringify(req.body);
-    const region = target.searchParams.get('region') ?? 'US';
+    // 回放请求不带 region 参数时，沿用页面 Cookie 中的当前站点，避免默认 US 抓错市场
+    const cookieRegion = document.cookie
+      .split('; ')
+      .find((item) => item.startsWith('region='))
+      ?.split('=')[1];
+    const region = target.searchParams.get('region')
+      ?? (cookieRegion && /^[A-Z]{2}$/i.test(cookieRegion) ? cookieRegion.toUpperCase() : 'US');
     const language = /^\/(zh)(\/|$)/.test(location.pathname) ? 'ZH_CN' : 'EN_US';
     const pathWithQuery = fastMossPathWithQuery(target);
     const signedHeaders: Record<string, string> = target.pathname.startsWith('/api/')

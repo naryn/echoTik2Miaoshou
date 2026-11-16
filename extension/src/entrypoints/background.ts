@@ -16,6 +16,7 @@ import {
   outboxPending,
   saveClientIdentity,
   FIXED_SERVER_URL,
+  DEV_SERVER_URL,
   storageGet,
   storageGetMany,
   storageSet,
@@ -24,6 +25,21 @@ import {
 import { createApiClient, ApiError, type ApiClient } from '@/modules/api/client';
 import { createEchoTikAdapter, type EchoTikTransport } from '@/modules/echotik/adapter';
 import { createFastMossAdapter, type FastMossTransport, type CapturedApiCall } from '@/modules/fastmoss/adapter';
+import {
+  buildShopGoodsPath,
+  extractShopGoodsPage,
+  isOnSale,
+  normalizeShopItem,
+  parseShopTarget,
+  SHOP_SORT_OPTIONS,
+} from '@/modules/fastmoss/shop';
+import {
+  extractRegion,
+  hasUsableDetailSignal,
+  normalizeDetailSignals,
+  parseDetailTarget,
+  type CapturedDetail,
+} from '@/modules/fastmoss/detail';
 import { createRankingAdapter, resolveSource, type RankingTransports } from '@/modules/ranking/registry';
 import { RANKING_SOURCE_META, sourceMeta } from '@/modules/ranking/sources';
 import { ensureSingleTikTokTab, clearWorkerTabIfMatches, resolveDetailUrl } from '@/modules/tiktok/tab-manager';
@@ -36,7 +52,7 @@ import {
   type TaskStateMachine,
 } from '@/modules/runner/state-machine';
 import { sendMsg, wrapHandler } from '@/shared/messaging';
-import type { MessageMap } from '@/shared/types/messages';
+import type { MessageMap, SelectionPipelineState } from '@/shared/types/messages';
 import {
   ERROR_CODES,
   type AuthMe,
@@ -47,10 +63,12 @@ import {
   type RankingSource,
   type RunnerCheckpoint,
   type RuntimePublicState,
+  type ShopCollectProgress,
+  type ShopSortKey,
   type TaskStatus,
 } from '@/shared/types';
 
-const EXT_VERSION = '0.1.5';
+const EXT_VERSION = '0.2.0';
 const ALARM_TICK = 'echotik-tick';
 /** 强制更新检查间隔（自动检查，用户手动检测不受此限制） */
 const UPDATE_CHECK_INTERVAL_MS = 10 * 60 * 1000;
@@ -131,6 +149,9 @@ async function resolveTopCategoryLabel(
 }
 
 export default defineBackground(() => {
+  // 详情页自动采集去重：productId -> 上次采集时间戳（SW 重启即清空，可接受）
+  const detailCapturedRecently = new Map<string, number>();
+
   // ---------------- 顶层同步注册所有监听器（MV3 硬性要求） ----------------
   browser.runtime.onInstalled.addListener((details) => {
     void handleInstalled(details.reason);
@@ -145,8 +166,27 @@ export default defineBackground(() => {
   browser.tabs.onRemoved.addListener((tabId) => {
     void clearWorkerTabIfMatches(tabId).then(() => reconcile('tabs.onRemoved'));
   });
-  browser.tabs.onUpdated.addListener((tabId, changeInfo) => {
+  browser.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
     if (changeInfo.status === 'complete') void reconcile('tabs.onUpdated');
+    // FastMoss 商品详情页加载完成后，自动采集深度验证信号（去重 + 延时等待接口落库）。
+    // 采集前会步进滚动触发懒加载，一次拿全 baseInfo/overview/author（销量曲线、上架时间、达人占比等）。
+    const url = tab?.url ?? '';
+    if (/^https:\/\/www\.fastmoss\.com\/.*\/e-commerce\/detail\/\d{6,}/.test(url)) {
+      // 全流程在后台标签页自行采集，避免自动采集重复上报
+      if (tab?.active === false) return;
+      let productId: string;
+      try {
+        productId = parseDetailTarget(url).productId;
+      } catch {
+        return;
+      }
+      const last = detailCapturedRecently.get(productId) ?? 0;
+      if (Date.now() - last < 5 * 60 * 1000) return; // 5 分钟内不重复采集
+      detailCapturedRecently.set(productId, Date.now());
+      setTimeout(() => {
+        void captureFastMossDetailSignal(tabId, productId, true).catch(() => null);
+      }, 4_000);
+    }
   });
   browser.runtime.onMessage.addListener((msg: { type?: string; payload?: unknown }, sender, sendResponse) => {
     void routeMessage(msg, sender).then(sendResponse);
@@ -328,12 +368,19 @@ export default defineBackground(() => {
   let cachedApi: ApiClient | null = null;
 
   /**
+   * 解析当前服务地址：按设置页环境切换（prod=正式 / dev=本地开发）返回。
+   */
+  async function resolveServerUrl(): Promise<string> {
+    return (await storageGet('server_env')) === 'dev' ? DEV_SERVER_URL : FIXED_SERVER_URL;
+  }
+
+  /**
    * 获取远程 API 客户端（base URL 与鉴权均在请求时惰性读取，配置变更即时生效）
    */
   function getApi(): ApiClient {
     return (cachedApi ??= createApiClient({
-      // 服务地址内置，避免旧版本地存储或界面输入把请求发往错误环境。
-      getBaseUrl: async () => FIXED_SERVER_URL,
+      // 服务地址按环境切换惰性读取，切换后即时生效。
+      getBaseUrl: resolveServerUrl,
       getAuth: async () => {
         const s = await storageGetMany(['client_id', 'client_token']);
         return { client_id: s.client_id, client_token: s.client_token };
@@ -951,6 +998,17 @@ export default defineBackground(() => {
 
   let rankingProgress = { running: false, fetched: 0, limit: 0, page: 0, done: false, reason: '' };
   let rankingCancelled = false;
+  let shopProgress: ShopCollectProgress = {
+    running: false,
+    shop_id: '',
+    shop_name: '',
+    page: 0,
+    fetched: 0,
+    total: null,
+    done: false,
+    reason: '',
+  };
+  let shopCancelled = false;
   let presetBatchProgress = { running: false, current: 0, total: 0, completed: 0, failed: 0, errors: [] as string[] };
 
   /**
@@ -1063,6 +1121,7 @@ export default defineBackground(() => {
         category: e.category ?? null,
         sales_raw: e.sales?.raw ?? null,
         gmv_raw: e.gmv?.raw ?? null,
+        ...(e.raw_excerpt ?? {}),
       },
     };
   }
@@ -1296,6 +1355,268 @@ export default defineBackground(() => {
     return { echotik: createEchoTikTransport(), fastmoss: createFastMossTransport() };
   }
 
+  /**
+   * 步进滚动 FastMoss 详情页，触发懒加载区块（达人分布 / 视频 / 评论等
+   * IntersectionObserver），以便一次拿全深度验证接口。
+   */
+  async function scrollFastMossDetail(tabId: number): Promise<void> {
+    try {
+      await browser.scripting.executeScript({
+        target: { tabId },
+        func: async () => {
+          const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+          for (let i = 0; i < 40; i++) {
+            window.scrollTo(0, window.scrollY + 600);
+            await sleep(160);
+            if (window.scrollY + window.innerHeight >= document.body.scrollHeight) break;
+          }
+          window.scrollTo(0, document.body.scrollHeight);
+          return true;
+        },
+      });
+    } catch {
+      // 注入失败（页面未就绪/权限受限）时忽略，仍尝试读取已捕获的调用
+    }
+    await new Promise((r) => setTimeout(r, 2_500));
+  }
+
+  /**
+   * 采集 FastMoss 详情页的深度验证信号并上报（选品模块数据源之一）。
+   * @param tabId 指定标签页（缺省自动查找 FastMoss 详情页 tab）
+   * @param productId 指定商品 ID（缺省从 tab URL 解析）
+   * @param scrollFirst 采集前是否先滚动触发懒加载（自动采集用，一次拿全）
+   * @param regionOverride 指定站点（批量采集时商品归属站点以榜单数据为准）
+   */
+  async function captureFastMossDetailSignal(
+    tabId?: number,
+    productId?: string,
+    scrollFirst = false,
+    regionOverride?: string,
+  ): Promise<{ external_product_id: string; usable: boolean }> {
+    let tab: { id?: number; url?: string } | null = null;
+    if (tabId != null) {
+      tab = await browser.tabs.get(tabId).catch(() => null);
+    }
+    if (!tab?.id) {
+      const tabs = await browser.tabs.query({ url: ['https://www.fastmoss.com/*'] });
+      tab = tabs.find((t) => t.id != null && /\/e-commerce\/detail\//.test(t.url ?? '')) ?? null;
+    }
+    if (!tab?.id) {
+      throw new Error('未找到 FastMoss 商品详情页，请先打开详情页');
+    }
+
+    const resolvedId = productId ?? parseDetailTarget(tab.url ?? '').productId;
+    // 自动采集：先滚动触发懒加载，再读取，确保达人占比等字段齐全
+    if (scrollFirst) await scrollFastMossDetail(tab.id);
+    // 读取捕获到的详情接口（含 fullBody），可能因 content script 未就绪而失败
+    const raw = await sendMsg('fastmoss.readCapturedCalls', undefined, tab.id)
+      .catch(() => ({ calls: [] as import('@/shared/types/messages').FastMossCapturedCall[] }));
+    const calls: CapturedDetail[] = (raw.calls ?? []).map((c) => ({ url: c.url, fullBody: c.fullBody }));
+
+    const region =
+      regionOverride
+      || extractRegion(calls)
+      || (await readRankingPageSelection('FASTMOSS').catch(() => ({}) as Partial<RankingQuery>)).region
+      || '';
+    if (!region) throw new Error('未能识别站点，请确认已打开 FastMoss 商品详情页');
+
+    const signal = normalizeDetailSignals(calls, resolvedId, region);
+    const usable = hasUsableDetailSignal(signal);
+    if (usable) await getApi().upsertSelectionSignal(signal);
+    return { external_product_id: resolvedId, usable };
+  }
+
+  // ---------------- 选品全流程（榜单采集 → 批量详情验证 → 生成队列） ----------------
+
+  /** 全流程状态（内存态，UI 轮询读取） */
+  let pipelineState: SelectionPipelineState = {
+    running: false,
+    stage: 'IDLE',
+    label: '未运行',
+    total: 0,
+    done: 0,
+    failed: 0,
+    message: '',
+    errors: [],
+  };
+  /** 全流程取消标记 */
+  let pipelineCancelled = false;
+
+  /** 局部更新全流程状态 */
+  function patchPipeline(patch: Partial<SelectionPipelineState>): void {
+    pipelineState = { ...pipelineState, ...patch };
+  }
+
+  /** 确保存在一个 FastMoss 榜单页；没有则在后台打开榜单页 */
+  async function ensureFastMossRankTab(): Promise<number> {
+    const existing = await findRankingTab('FASTMOSS');
+    if (existing?.id) {
+      await waitTabLoaded(existing.id, 30_000);
+      return existing.id;
+    }
+    const created = await browser.tabs.create({
+      url: 'https://www.fastmoss.com/zh/e-commerce/saleslist',
+      active: false,
+    });
+    if (!created.id) throw new Error('无法打开 FastMoss 榜单页');
+    await waitTabLoaded(created.id, 30_000);
+    await new Promise((r) => setTimeout(r, 2_500));
+    return created.id;
+  }
+
+  /**
+   * 后台标签页打开商品详情页采集深度验证信号，采集完即关闭。
+   * @param externalProductId FastMoss 商品 ID
+   * @param region 商品所属站点（以榜单数据为准）
+   */
+  async function captureDetailInBackgroundTab(
+    externalProductId: string,
+    region: string,
+  ): Promise<boolean> {
+    const tab = await browser.tabs.create({
+      url: `https://www.fastmoss.com/zh/e-commerce/detail/${externalProductId}`,
+      active: false,
+    });
+    const tabId = tab.id;
+    if (!tabId) return false;
+    try {
+      await waitTabLoaded(tabId, 30_000);
+      await new Promise((r) => setTimeout(r, 2_000));
+      // content script 可能尚未就绪：首次滚动触发懒加载，未拿到信号时重试读取
+      for (let attempt = 0; attempt < 3; attempt++) {
+        if (pipelineCancelled) return false;
+        const res = await captureFastMossDetailSignal(
+          tabId,
+          externalProductId,
+          attempt === 0,
+          region,
+        );
+        if (res.usable) return true;
+        await new Promise((r) => setTimeout(r, 1_500));
+      }
+      return false;
+    } catch {
+      return false;
+    } finally {
+      await browser.tabs.remove(tabId).catch(() => undefined);
+    }
+  }
+
+  /**
+   * 一键全流程：FastMoss 四榜采集 → 批量详情页深度验证 → 生成当日队列。
+   * 立即返回初始状态，实际流程在后台异步推进，UI 轮询进度。
+   */
+  async function runSelectionPipeline(payload: {
+    include_ranking?: boolean;
+    verify_limit?: number;
+    ranking_limit?: number;
+  }): Promise<SelectionPipelineState> {
+    if (pipelineState.running) return pipelineState;
+    pipelineCancelled = false;
+    const verifyLimit = Math.min(Math.max(payload.verify_limit ?? 10, 1), 50);
+    const rankingLimit = Math.min(Math.max(payload.ranking_limit ?? 50, 10), 200);
+    pipelineState = {
+      running: true,
+      stage: 'RANKING',
+      label: '准备中',
+      total: 0,
+      done: 0,
+      failed: 0,
+      message: '',
+      errors: [],
+      started_at: new Date().toISOString(),
+      finished_at: null,
+    };
+
+    void (async () => {
+      try {
+        if (payload.include_ranking !== false) {
+          const variants = ['top-sold', 'hot-sell', 'news-burst', 'video-rank'];
+          patchPipeline({
+            stage: 'RANKING',
+            total: variants.length,
+            done: 0,
+            message: '正在准备 FastMoss 榜单页',
+          });
+          await ensureFastMossRankTab();
+          for (let i = 0; i < variants.length; i++) {
+            if (pipelineCancelled) throw new Error('CANCELLED');
+            patchPipeline({
+              label: `榜单采集（${i + 1}/${variants.length}）`,
+              message: variants[i]!,
+            });
+            await runRankingCollect(
+              withYesterdayForDailyPreset({
+                source: 'FASTMOSS',
+                region: '',
+                rankingVariant: variants[i]!,
+                rankingType: 'daily',
+                period: { type: 'daily' },
+                startRank: 1,
+                limit: rankingLimit,
+                perPage: 10,
+              }),
+            );
+            if (rankingProgress.reason === 'WAITING_VERIFICATION') {
+              throw new Error('FastMoss 需要人工完成滑块验证，请打开 FastMoss 页面验证后重试');
+            }
+            patchPipeline({ done: i + 1 });
+          }
+        }
+
+        if (pipelineCancelled) throw new Error('CANCELLED');
+        patchPipeline({
+          stage: 'DETAIL',
+          label: '深度验证',
+          total: 0,
+          done: 0,
+          failed: 0,
+          message: '读取待验证商品',
+        });
+        const tasks = (await getApi().listDeepVerifyTasks({ limit: verifyLimit })).items ?? [];
+        patchPipeline({
+          total: tasks.length,
+          message: tasks.length ? '' : '没有需要深度验证的商品',
+        });
+        for (let i = 0; i < tasks.length; i++) {
+          if (pipelineCancelled) throw new Error('CANCELLED');
+          const task = tasks[i]!;
+          patchPipeline({
+            label: `深度验证（${i + 1}/${tasks.length}）`,
+            message: task.title || task.external_product_id,
+          });
+          const ok = await captureDetailInBackgroundTab(task.external_product_id, task.region);
+          patchPipeline({ done: i + 1, failed: pipelineState.failed + (ok ? 0 : 1) });
+          await new Promise((r) => setTimeout(r, 800));
+        }
+
+        if (pipelineCancelled) throw new Error('CANCELLED');
+        patchPipeline({ stage: 'QUEUE', label: '生成队列', message: '正在打分分档' });
+        const generated = await getApi().generateSelectionQueue({});
+        patchPipeline({
+          running: false,
+          stage: 'DONE',
+          label: '完成',
+          message: `候选 ${generated.candidate_count} 条，P0 ${generated.p0_count} 条`,
+          finished_at: new Date().toISOString(),
+        });
+      } catch (e) {
+        const cancelled = pipelineCancelled || (e instanceof Error && e.message === 'CANCELLED');
+        const text = e instanceof Error ? e.message : String(e);
+        patchPipeline({
+          running: false,
+          stage: cancelled ? 'CANCELLED' : 'FAILED',
+          label: cancelled ? '已取消' : '失败',
+          message: text,
+          errors: cancelled ? pipelineState.errors : [...pipelineState.errors, text],
+          finished_at: new Date().toISOString(),
+        });
+      }
+    })();
+
+    return pipelineState;
+  }
+
   const FASTMOSS_SETTLE_MS = 2_000;
   const FASTMOSS_VERIFICATION_WAIT_MS = 5 * 60_000;
 
@@ -1314,16 +1635,73 @@ export default defineBackground(() => {
     await broadcastState();
     await browser.tabs.reload(tab.id);
     await waitTabLoaded(tab.id, 30_000);
+    const ready = await awaitFastMossClear(tab.id, (reason) => {
+      rankingProgress = { ...rankingProgress, reason };
+    });
+    if (!ready) {
+      rankingProgress = {
+        ...rankingProgress,
+        running: false,
+        done: true,
+        reason: 'WAITING_VERIFICATION',
+      };
+      await broadcastState();
+    }
+    return ready;
+  }
 
+  /**
+   * 轮询 FastMoss 页面验证状态，等待人工完成滑块并稳定一段时间。
+   * 仅观察页面状态，不模拟或绕过验证。
+   * @param tabId FastMoss 标签页
+   * @param onReason 状态变化回调（用于更新对应任务的进度文案）
+   */
+  async function awaitFastMossClear(
+    tabId: number,
+    onReason: (reason: string) => void,
+  ): Promise<boolean> {
     const startedAt = Date.now();
     let clearSince: number | null = null;
+    let missingHits = 0;
+    let missingSince: number | null = null;
+    let reloadAttempted = false;
+    let lastReason = '';
+    const setReason = (reason: string) => {
+      if (reason === lastReason) return;
+      lastReason = reason;
+      onReason(reason);
+    };
     while (Date.now() - startedAt < FASTMOSS_VERIFICATION_WAIT_MS) {
       let state: 'CLEAR' | 'CHALLENGE' | 'ACCESS_RESTRICTED';
       try {
-        state = (await sendMsg('fastmoss.checkChallenge', undefined, tab.id)).state;
+        state = (await sendMsg('fastmoss.checkChallenge', undefined, tabId)).state;
+        missingHits = 0;
+        missingSince = null;
       } catch (e) {
         if (!isMissingReceiver(e)) throw e;
-        await new Promise((resolve) => setTimeout(resolve, 600));
+        missingHits += 1;
+        missingSince ??= Date.now();
+        // 刷新后仍长时间无法连接页面脚本，直接失败并给出可操作提示，避免一直卡住
+        if (Date.now() - missingSince > 30_000) {
+          throw new Error('无法连接 FastMoss 页面脚本，请确认店铺页已打开并刷新后重试');
+        }
+        // 扩展重载后，已打开的 FastMoss 页面不会自动重新注入 content script；
+        // 连续失联时刷新一次页面，让脚本重新注入。
+        if (!reloadAttempted && missingHits >= 2) {
+          reloadAttempted = true;
+          setReason('REFRESHING_FASTMOSS');
+          await broadcastState();
+          try {
+            await browser.tabs.reload(tabId);
+            await waitTabLoaded(tabId, 20_000);
+          } catch {
+            // 页面已关闭等场景交给后续重试与超时处理
+          }
+        } else if (missingHits >= 6) {
+          setReason('CONTENT_SCRIPT_MISSING');
+          await broadcastState();
+        }
+        await new Promise((resolve) => setTimeout(resolve, 700));
         continue;
       }
       if (state === 'CLEAR') {
@@ -1333,23 +1711,220 @@ export default defineBackground(() => {
           await new Promise((resolve) => setTimeout(resolve, 500));
           continue;
         }
-        rankingProgress = { ...rankingProgress, reason: '' };
+        setReason('');
         await broadcastState();
         return true;
       }
       clearSince = null;
-      rankingProgress = { ...rankingProgress, reason: 'WAITING_VERIFICATION' };
+      setReason('WAITING_VERIFICATION');
       await broadcastState();
       await new Promise((resolve) => setTimeout(resolve, 1_000));
     }
-    rankingProgress = {
-      ...rankingProgress,
-      running: false,
-      done: true,
-      reason: 'WAITING_VERIFICATION',
+    return false;
+  }
+
+  /**
+   * 定位或打开指定店铺的 FastMoss 页面。
+   * 已打开同店铺页面时直接复用；否则优先复用其他店铺页，避免堆积标签页。
+   * @param shopUrl 店铺详情页
+   * @param shopId 店铺 ID
+   */
+  async function ensureShopTab(shopUrl: string, shopId: string): Promise<number> {
+    const tabs = await browser.tabs.query({ url: ['https://www.fastmoss.com/*'] });
+    const sameShop = tabs.find((t) => t.id != null && (t.url ?? '').includes(`/shop-marketing/detail/${shopId}`));
+    if (sameShop?.id != null) {
+      // 被 Chrome 休眠/丢弃的标签页需要重新加载，否则 content script 不可用
+      const detail = await browser.tabs.get(sameShop.id).catch(() => null);
+      if (detail?.discarded) {
+        await browser.tabs.reload(sameShop.id);
+      }
+      await waitTabLoaded(sameShop.id);
+      return sameShop.id;
+    }
+    const anyShop = tabs.find((t) => t.id != null && /shop-marketing\/detail\//.test(t.url ?? ''));
+    if (anyShop?.id != null) {
+      await browser.tabs.update(anyShop.id, { url: shopUrl });
+      await waitTabLoaded(anyShop.id, 30_000);
+      return anyShop.id;
+    }
+    // 设为前台标签页，避免后台标签被浏览器冻结导致 content script 不注入
+    const created = await browser.tabs.create({ url: shopUrl, active: true });
+    if (created.id == null) {
+      throw Object.assign(new Error('打开 FastMoss 店铺页面失败'), {
+        code: ERROR_CODES.RANKING_SOURCE_OFFLINE,
+      });
+    }
+    await waitTabLoaded(created.id, 30_000);
+    return created.id;
+  }
+
+  /**
+   * 执行店铺商品抓取：打开店铺页 → 分页调用 /api/shop/v3/goods → 保存为快照
+   * 每次点击都会创建新快照，不覆盖历史；无商品时不创建空快照。
+   * @param input 店铺链接与排序维度
+   */
+  async function runShopCollect(input: { shop_url: string; sort: ShopSortKey }): Promise<void> {
+    if (shopProgress.running) throw new Error('已有店铺抓取正在进行，请等待完成');
+    if (rankingProgress.running) throw new Error('榜单采集正在进行，请完成后再抓取店铺');
+    const target = parseShopTarget(input.shop_url);
+    const sortLabel = SHOP_SORT_OPTIONS.find((o) => o.value === input.sort)?.label ?? input.sort;
+    const pageSize = 10;
+    shopCancelled = false;
+    shopProgress = {
+      running: true,
+      shop_id: target.shopId,
+      shop_name: '',
+      page: 0,
+      fetched: 0,
+      total: null,
+      done: false,
+      reason: 'REFRESHING_FASTMOSS',
     };
     await broadcastState();
-    return false;
+
+    let snapshotId: string | undefined;
+    let uploaded = 0;
+    let reason = 'UNKNOWN';
+    let uploadFailed = false;
+    try {
+      const tabId = await ensureShopTab(target.shopUrl, target.shopId);
+      const ready = await awaitFastMossClear(tabId, (nextReason) => {
+        shopProgress = { ...shopProgress, reason: nextReason };
+      });
+      if (!ready) {
+        const timeoutReason = shopProgress.reason === 'WAITING_VERIFICATION'
+          ? 'WAITING_VERIFICATION'
+          : 'CONTENT_SCRIPT_MISSING';
+        shopProgress = { ...shopProgress, running: false, done: true, reason: timeoutReason };
+        await broadcastState();
+        return;
+      }
+
+      let page = 1;
+      let total: number | null = null;
+      let collectedRaw = 0;
+      let region = '';
+      while (page <= 300) {
+        if (shopCancelled) {
+          reason = 'CANCELLED';
+          break;
+        }
+        const response = await sendToFastMossTab(tabId, {
+          path: buildShopGoodsPath(target.shopId, page, pageSize, input.sort),
+        });
+        const { items, total: pageTotal } = extractShopGoodsPage(response);
+        if (pageTotal != null && pageTotal >= 0) total = pageTotal;
+        if (items.length === 0) {
+          reason = total == null ? 'NO_MORE_DATA' : 'NO_MORE_PAGES';
+          break;
+        }
+        collectedRaw += items.length;
+        const onSaleItems = items.filter(isOnSale);
+        if (!snapshotId) {
+          const sample = onSaleItems[0] ?? items[0]!;
+          region = String(sample.region ?? 'MX');
+          const shopInfo =
+            sample.shop_info && typeof sample.shop_info === 'object'
+              ? (sample.shop_info as Record<string, unknown>)
+              : null;
+          const shopName = String(sample.shop_name ?? shopInfo?.name ?? '');
+          const snapshot = await getApi().createShopSnapshot({
+            region,
+            filter_json: {
+              shop_id: target.shopId,
+              shop_name: shopName,
+              shop_url: target.shopUrl,
+              sort: input.sort,
+              sort_label: sortLabel,
+              d_type: 7,
+              date_type: -1,
+              pagesize: pageSize,
+              total,
+            },
+            request_id: crypto.randomUUID(),
+          });
+          snapshotId = snapshot.snapshot_id;
+          shopProgress = { ...shopProgress, shop_name: shopName, total, snapshot_id: snapshotId };
+          await broadcastState();
+        }
+        const entries = onSaleItems.map((item, index) =>
+          normalizeShopItem(item, region, uploaded + index + 1),
+        );
+        for (let i = 0; i < entries.length; i += 50) {
+          const chunk = entries.slice(i, i + 50).map(toRemoteEntry);
+          try {
+            await getApi().upsertSnapshotEntries(snapshotId, chunk, crypto.randomUUID());
+            uploaded += chunk.length;
+          } catch {
+            uploadFailed = true;
+            break;
+          }
+        }
+        shopProgress = { ...shopProgress, page, fetched: uploaded, total };
+        await broadcastState();
+        if (uploadFailed) {
+          reason = 'UPLOAD_PARTIAL';
+          break;
+        }
+        if (total != null && collectedRaw >= total) {
+          reason = 'COMPLETED';
+          break;
+        }
+        // 接口若对 pagesize 有上限，按实际返回条数推算是否已到末页
+        if (total != null && items.length < pageSize && page * Math.max(items.length, 1) >= total) {
+          reason = 'NO_MORE_PAGES';
+          break;
+        }
+        page += 1;
+        // 控制请求节奏，降低触发风控的概率
+        await new Promise((resolve) => setTimeout(resolve, 800 + Math.random() * 700));
+      }
+    } catch (e) {
+      if (snapshotId) {
+        await getApi().finishSnapshot(snapshotId, uploaded > 0 ? 'PARTIAL' : 'FAILED', uploaded).catch(() => undefined);
+      }
+      shopProgress = {
+        ...shopProgress,
+        running: false,
+        done: true,
+        reason: `FAILED: ${(e as Error).message}`,
+        snapshot_id: snapshotId,
+      };
+      await broadcastState();
+      throw e;
+    }
+
+    if (!snapshotId) {
+      shopProgress = {
+        ...shopProgress,
+        running: false,
+        done: true,
+        reason: reason === 'UNKNOWN' ? 'NO_MORE_DATA' : reason,
+      };
+      await broadcastState();
+      return;
+    }
+    const finalStatus = reason === 'CANCELLED' || reason === 'UPLOAD_PARTIAL'
+      ? 'PARTIAL'
+      : uploaded > 0
+        ? 'COMPLETED'
+        : 'FAILED';
+    await getApi().finishSnapshot(snapshotId, finalStatus, uploaded).catch(() => undefined);
+    shopProgress = {
+      ...shopProgress,
+      running: false,
+      done: true,
+      fetched: uploaded,
+      reason: uploadFailed ? 'UPLOAD_PARTIAL' : reason,
+      snapshot_id: snapshotId,
+    };
+    await broadcastState();
+    void dlog('background', '店铺抓取完成', {
+      shopId: target.shopId,
+      snapshotId,
+      uploaded,
+      reason,
+    });
   }
 
   /**
@@ -1506,6 +2081,12 @@ export default defineBackground(() => {
         await storageSet('server_url', FIXED_SERVER_URL);
         return { saved: true as const };
       }),
+      'client.setServerEnv': wrapHandler<'client.setServerEnv'>(async (payload) => {
+        // 切换环境：prod=正式 / dev=本地开发，切换后 getBaseUrl 即时生效
+        const env = payload.env === 'dev' ? 'dev' : 'prod';
+        await storageSet('server_env', env);
+        return { saved: true as const, base_url: env === 'dev' ? DEV_SERVER_URL : FIXED_SERVER_URL };
+      }),
       'plugin.checkUpdate': wrapHandler<'plugin.checkUpdate'>(async () => {
         // 手动检测必须立即请求，并把结论落盘供门禁与界面共用
         const update = await checkForceUpdate(true);
@@ -1584,6 +2165,24 @@ export default defineBackground(() => {
       'ranking.getProgress': wrapHandler<'ranking.getProgress'>(async () => rankingProgress),
       'ranking.cancelCollect': wrapHandler<'ranking.cancelCollect'>(async () => {
         rankingCancelled = true;
+        return { cancelled: true as const };
+      }),
+      'shop.startCollect': wrapHandler<'shop.startCollect'>(async (payload) => {
+        await assertUpToDate();
+        // 立即校验入参，避免异步任务里才暴露链接错误
+        parseShopTarget(payload.shop_url);
+        void runShopCollect(payload).catch((e) => {
+          const reason = shopProgress.reason?.startsWith('FAILED')
+            ? shopProgress.reason
+            : `FAILED: ${(e as Error).message}`;
+          shopProgress = { ...shopProgress, running: false, done: true, reason };
+          void broadcastState();
+        });
+        return { started: true as const };
+      }),
+      'shop.getProgress': wrapHandler<'shop.getProgress'>(async () => shopProgress),
+      'shop.cancelCollect': wrapHandler<'shop.cancelCollect'>(async () => {
+        shopCancelled = true;
         return { cancelled: true as const };
       }),
       'ranking.readPageSelection': wrapHandler<'ranking.readPageSelection'>(async (payload) =>
@@ -1935,6 +2534,44 @@ export default defineBackground(() => {
       'tiktok.detectMiaoshou': notHere(),
       'tiktok.submitCollect': notHere(),
       'tiktok.verifyCollect': notHere(),
+      'selection.captureDetail': wrapHandler<'selection.captureDetail'>(async (payload) => {
+        const p = (payload ?? {}) as { product_id?: string; tab_id?: number };
+        return captureFastMossDetailSignal(p.tab_id, p.product_id);
+      }),
+      'selection.queueGenerate': wrapHandler<'selection.queueGenerate'>(async (payload) =>
+        getApi().generateSelectionQueue((payload ?? {}) as { queue_date?: string; p0_limit?: number }),
+      ),
+      'selection.listQueue': wrapHandler<'selection.listQueue'>(async (payload) =>
+        getApi().listSelectionQueue((payload ?? {}) as { queue_date?: string; tier?: string }),
+      ),
+      'selection.listWatchlistShops': wrapHandler<'selection.listWatchlistShops'>(async (payload) =>
+        getApi().listWatchlistShops((payload ?? {}) as { shop_type?: string }),
+      ),
+      'selection.addWatchlistShop': wrapHandler<'selection.addWatchlistShop'>(async (payload) =>
+        getApi().createWatchlistShop(payload as never),
+      ),
+      'selection.deleteWatchlistShop': wrapHandler<'selection.deleteWatchlistShop'>(async (payload) =>
+        getApi().deleteWatchlistShop((payload as { shop_id: string }).shop_id),
+      ),
+      'selection.deepVerifyTasks': wrapHandler<'selection.deepVerifyTasks'>(async (payload) =>
+        getApi().listDeepVerifyTasks((payload ?? {}) as { limit?: number; stale_hours?: number }),
+      ),
+      'selection.runPipeline': wrapHandler<'selection.runPipeline'>(async (payload) =>
+        runSelectionPipeline(
+          (payload ?? {}) as {
+            include_ranking?: boolean;
+            verify_limit?: number;
+            ranking_limit?: number;
+          },
+        ),
+      ),
+      'selection.pipelineProgress': wrapHandler<'selection.pipelineProgress'>(async () => pipelineState),
+      'selection.cancelPipeline': wrapHandler<'selection.cancelPipeline'>(async () => {
+        pipelineCancelled = true;
+        rankingCancelled = true;
+        patchPipeline({ message: '正在取消…' });
+        return pipelineState;
+      }),
       'runtime.state.push': wrapHandler<'runtime.state.push'>(async () => undefined),
     };
     const handler = handlers[type];

@@ -11,6 +11,8 @@ import type {
   RunnerCheckpoint,
   CategoryNode,
   ProductRankingEntry,
+  ShopCollectProgress,
+  ShopSortKey,
 } from './domain';
 import type { RankingPreset } from './remote';
 import type {
@@ -50,6 +52,7 @@ export interface MessageMap {
   'client.getState': { req: void; res: RuntimePublicState };
   'client.testConnection': { req: void; res: { connected: boolean; latency_ms: number } };
   'client.updateServerUrl': { req: { server_url: string }; res: { saved: true } };
+  'client.setServerEnv': { req: { env: 'prod' | 'dev' }; res: { saved: true; base_url: string } };
   'plugin.checkUpdate': { req: void; res: { version: string; download_url: string; notes: string; update_available: boolean } };
   'runner.start': { req: { batchId: string }; res: { started: true } };
   'runner.pause': { req: void; res: { paused: true } };
@@ -73,6 +76,14 @@ export interface MessageMap {
       reason?: string;
     };
   };
+  /** 店铺抓取：打开店铺页并分页抓取全部在售商品，每次点击创建新快照 */
+  'shop.startCollect': {
+    req: { shop_url: string; sort: ShopSortKey };
+    res: { started: true };
+  };
+  'shop.getProgress': { req: void; res: ShopCollectProgress };
+  /** 取消进行中的店铺抓取（已抓数据保留并标 PARTIAL） */
+  'shop.cancelCollect': { req: void; res: { cancelled: true } };
   'widget.openDashboard': { req: void; res: { opened: true } };
   'widget.locateWorkerTab': { req: void; res: { focused: boolean } };
 
@@ -157,6 +168,53 @@ export interface MessageMap {
     req: void;
     res: { state: 'CLEAR' | 'CHALLENGE' | 'ACCESS_RESTRICTED'; evidence: string };
   };
+  // ---- 选品模块（模块一）----
+  /** 采集当前 FastMoss 详情页的深度验证信号并上报（返回是否可用） */
+  'selection.captureDetail': {
+    req: { product_id?: string; tab_id?: number } | void;
+    res: { external_product_id: string; usable: boolean };
+  };
+  /** 手动生成当日队列（幂等：重跑覆盖当日旧队列） */
+  'selection.queueGenerate': {
+    req: { queue_date?: string; p0_limit?: number } | void;
+    res: { queue_date: string; candidate_count: number; p0_count: number };
+  };
+  /** 查询当日/指定档位队列 */
+  'selection.listQueue': {
+    req: { queue_date?: string; tier?: string };
+    res: { items: SelectionCandidate[] };
+  };
+  /** 对标/目标店铺列表 */
+  'selection.listWatchlistShops': {
+    req: { shop_type?: string } | void;
+    res: { items: SelectionWatchlistShop[] };
+  };
+  /** 新增对标/目标店铺（重复添加返回已有记录） */
+  'selection.addWatchlistShop': {
+    req: {
+      fastmoss_shop_id: string;
+      shop_name?: string;
+      shop_type?: 'BENCHMARK' | 'TARGET';
+      region?: string;
+    };
+    res: SelectionWatchlistShop;
+  };
+  /** 删除对标/目标店铺 */
+  'selection.deleteWatchlistShop': { req: { shop_id: string }; res: { deleted: string } };
+  /** 待深度验证的候选商品（近 N 小时无信号） */
+  'selection.deepVerifyTasks': {
+    req: { limit?: number; stale_hours?: number } | void;
+    res: { items: SelectionDeepVerifyTask[] };
+  };
+  /** 一键全流程：榜单采集 → 批量详情验证 → 生成队列 */
+  'selection.runPipeline': {
+    req: { include_ranking?: boolean; verify_limit?: number; ranking_limit?: number } | void;
+    res: SelectionPipelineState;
+  };
+  /** 全流程进度（UI 轮询） */
+  'selection.pipelineProgress': { req: void; res: SelectionPipelineState };
+  /** 取消全流程 */
+  'selection.cancelPipeline': { req: void; res: SelectionPipelineState };
   /** 商品列表（服务端分页/筛选，普通账号自动按自身数据隔离） */
   'product.list': {
     req: {
@@ -390,6 +448,8 @@ export interface FastMossCapturedCall {
   /** 请求头（仅保留签名/鉴权相关，如 _time / cnonce / fm-sign） */
   headers?: Record<string, string>;
   topKeys?: string[];
+  /** 详情页相关接口的完整响应体（选品深度验证用，仅 isDetailUrl 命中时保留） */
+  fullBody?: unknown;
   status?: number;
   at: string;
 }
@@ -413,6 +473,70 @@ export interface FastMossBridgeResponse {
   data?: unknown;
   error?: string;
   status?: number;
+}
+
+/** 选品候选池/队列条目（服务端 candidate_out 结构） */
+export interface SelectionCandidate {
+  candidate_id: string;
+  client_id: string;
+  product_id: string;
+  source: string;
+  queue_date: string;
+  tier: string;
+  hard_filter: Record<string, unknown> | null;
+  score: Record<string, unknown> | null;
+  /** P0 不足每日下限时补入的条目（未通过 is_emerging） */
+  backfilled?: boolean;
+  entered_at: string;
+  product?: {
+    id: string;
+    platform: string;
+    region: string;
+    external_product_id: string;
+    title: string;
+    shop_name: string;
+    image_url: string;
+    detail_url: string;
+  };
+}
+
+/** 对标/目标店铺（服务端 watchlist_shop_out + 已采集商品数） */
+export interface SelectionWatchlistShop {
+  shop_id: string;
+  client_id: string;
+  shop_type: 'BENCHMARK' | 'TARGET';
+  fastmoss_shop_id: string;
+  shop_name: string;
+  region: string;
+  created_at: string;
+  product_count?: number;
+}
+
+/** 待深度验证的候选商品 */
+export interface SelectionDeepVerifyTask {
+  product_id: string;
+  external_product_id: string;
+  region: string;
+  title: string;
+  shop_name: string;
+  image_url: string;
+  detail_url: string;
+  best_rank: number | null;
+  last_seen_at: string | null;
+}
+
+/** 选品全流程进度 */
+export interface SelectionPipelineState {
+  running: boolean;
+  stage: 'IDLE' | 'RANKING' | 'DETAIL' | 'QUEUE' | 'DONE' | 'FAILED' | 'CANCELLED';
+  label: string;
+  total: number;
+  done: number;
+  failed: number;
+  message: string;
+  errors: string[];
+  started_at?: string | null;
+  finished_at?: string | null;
 }
 
 /** MAIN world 桥请求体（EchoTik 页面同源请求） */

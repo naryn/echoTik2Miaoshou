@@ -18,40 +18,13 @@ import type {
   SnapshotSummary,
 } from '@/shared/types';
 import type { RankingPreset } from '@/shared/types/remote';
+import { REGION_OPTIONS } from '@/shared/constants/regions';
 import { classifyError, formatTime, statusBadgeClass, statusText, uuid } from '../utils';
 
 const router = useRouter();
 
 // ---------------- 表单状态（配置驱动，能力来自 docs/adapters/echotik-mapping.md） ----------------
 
-/** 站点选项：接口无站点参数（待验证），以 EchoTik 页面会话为准；默认墨西哥 */
-const REGION_OPTIONS = [
-  { value: 'ALL', label: '全球' },
-  { value: 'US', label: '美国' },
-  { value: 'MX', label: '墨西哥' },
-  { value: 'BR', label: '巴西' },
-  { value: 'VN', label: '越南' },
-  { value: 'TH', label: '泰国' },
-  { value: 'PH', label: '菲律宾' },
-  { value: 'MY', label: '马来西亚' },
-  { value: 'ID', label: '印尼' },
-  { value: 'SG', label: '新加坡' },
-  { value: 'JP', label: '日本' },
-  { value: 'UK', label: '英国' },
-  { value: 'ES', label: '西班牙' },
-  { value: 'DE', label: '德国' },
-  { value: 'IT', label: '意大利' },
-  { value: 'FR', label: '法国' },
-  { value: 'GR', label: '希腊' },
-  { value: 'BE', label: '比利时' },
-  { value: 'CZ', label: '捷克' },
-  { value: 'PL', label: '波兰' },
-  { value: 'PT', label: '葡萄牙' },
-  { value: 'AT', label: '奥地利' },
-  { value: 'HU', label: '匈牙利' },
-  { value: 'NL', label: '荷兰' },
-  { value: 'IE', label: '爱尔兰' },
-] as const;
 
 /** 榜单变体（已证实三接口路径 + 商品库列表接口） */
 const VARIANT_OPTIONS = [

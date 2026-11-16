@@ -20,6 +20,20 @@ const acting = ref(false);
 
 /** 是否已完成激活认证 */
 const authorized = computed(() => !!store.state?.authorized);
+/** 是否管理员角色（选品页仅管理员可见） */
+const isAdmin = computed(() => store.state?.role === 'ADMIN');
+/** 导航项：选品页仅管理员可见 */
+const navRoutes = computed(() => [
+  { to: '/', label: '概览' },
+  ...(isAdmin.value ? [{ to: '/selection', label: '选品' }] : []),
+  { to: '/ranking', label: '榜单采集' },
+  { to: '/shop', label: '店铺抓取' },
+  { to: '/ranking-history', label: '历史榜单' },
+  { to: '/products', label: '商品列表' },
+  { to: '/tasks', label: '任务' },
+  { to: '/logs', label: '日志' },
+  { to: '/settings', label: '设置' },
+]);
 /** 授权页输入 */
 const authInput = ref('');
 const authBusy = ref(false);
@@ -172,15 +186,7 @@ async function doCancel(): Promise<void> {
 
     <nav v-if="authorized" class="app-nav">
       <RouterLink
-        v-for="r in [
-          { to: '/', label: '概览' },
-          { to: '/ranking', label: '榜单采集' },
-          { to: '/ranking-history', label: '历史榜单' },
-          { to: '/products', label: '商品列表' },
-          { to: '/tasks', label: '任务' },
-          { to: '/logs', label: '日志' },
-          { to: '/settings', label: '设置' },
-        ]"
+        v-for="r in navRoutes"
         :key="r.to"
         :to="r.to"
         :class="{ active: route.path === r.to }"

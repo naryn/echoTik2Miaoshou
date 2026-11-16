@@ -262,7 +262,31 @@ export interface ProductRankingEntry {
   category?: string;
   detail_url?: string;
   metrics?: Record<string, unknown>;
+  /** 写入服务端 product.raw_excerpt 的补充字段（店铺抓取保留销量/销售额/上架时间） */
+  raw_excerpt?: Record<string, unknown>;
   observed_at: string;
+}
+
+/** 店铺抓取排序维度：销售额 / 销量 / 上架时间 */
+export type ShopSortKey = 'sale_amount' | 'sold_count' | 'listed_at';
+
+/** 店铺抓取运行进度 */
+export interface ShopCollectProgress {
+  running: boolean;
+  /** FastMoss 店铺 ID */
+  shop_id: string;
+  /** 店铺名称（首页返回后回填） */
+  shop_name: string;
+  /** 已请求到的页码 */
+  page: number;
+  /** 已成功入库的商品数 */
+  fetched: number;
+  /** FastMoss 返回的商品总数（首页回填） */
+  total: number | null;
+  done: boolean;
+  reason?: string;
+  /** 本次抓取创建的快照 ID */
+  snapshot_id?: string;
 }
 
 /** 榜单适配器合约（多平台实现见 modules/ranking/registry.ts） */

@@ -28,7 +28,7 @@ npm run typecheck # TypeScript 类型检查
 
 ## 远程 API 配置
 
-- 默认 base URL：`http://localhost:8000`（可在管理台 → 设置 页修改并测试连接，保存于 `chrome.storage.local.server_url`）
+- 服务地址按环境切换（管理台 → 设置 → 服务环境）：正式 `http://39.102.73.231:8010`，开发 `http://localhost:9988`（本地服务端）
 - 统一响应 `{ data, error, request_id }`；账号级认证头 `Authorization: Bearer <auth_token>`
 - 同一 Token 在任意浏览器解析为同一个账号：普通用户仅能读取自己的数据，`role=ADMIN` 可读取全量数据
 - 商品等业务数据只读服务端，不做本地存储（仅保留运行必需的 outbox/断点）

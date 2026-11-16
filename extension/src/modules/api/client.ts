@@ -1,6 +1,6 @@
 /**
  * 远程 REST API 客户端（规范 §7）
- * - base URL 可配置（默认 http://localhost:8000）
+ * - base URL 按环境切换（正式内置地址 / 本地开发 http://localhost:9988）
  * - 统一响应 { data, error, request_id }，zod 校验
  * - 鉴权头 X-Client-Id / X-Client-Token（token 只存 chrome.storage.local，由调用方注入）
  * - 超时 + 有限重试（仅网络错误等 retryable 情况）
@@ -276,6 +276,32 @@ export function createApiClient(opts: ApiClientOptions) {
         SnapshotCreateResponseSchema,
       ) as Promise<SnapshotCreateResponse>;
     },
+    /**
+     * 创建店铺抓取快照（复用 rank_snapshots：ranking_type=shop，ranking_variant=shop-goods）
+     * @param payload 站点、店铺筛选信息与幂等键
+     */
+    createShopSnapshot(payload: {
+      region: string;
+      filter_json: Record<string, unknown>;
+      request_id: string;
+    }) {
+      return request(
+        'POST',
+        '/v1/rank-snapshots',
+        {
+          request_id: payload.request_id,
+          source_platform: 'FASTMOSS',
+          region: payload.region,
+          ranking_type: 'shop',
+          ranking_variant: 'shop-goods',
+          category_id: null,
+          period_start: null,
+          period_end: null,
+          filter_json: payload.filter_json,
+        },
+        SnapshotCreateResponseSchema,
+      ) as Promise<SnapshotCreateResponse>;
+    },
     /** 分页批量上传榜单明细（幂等，entries 需符合服务端 EntryItem 结构：sales/gmv 为数值） */
     upsertSnapshotEntries(snapshotId: string, entries: Record<string, unknown>[], requestId: string) {
       return request(
@@ -298,6 +324,7 @@ export function createApiClient(opts: ApiClientOptions) {
       ranking_type?: string;
       category_id?: string;
       status?: string;
+      source_platform?: string;
       date_from?: string;
       date_to?: string;
       page?: number;
@@ -379,6 +406,82 @@ export function createApiClient(opts: ApiClientOptions) {
         payload,
         CollectedImageSchema,
       ) as Promise<CollectedImage>;
+    },
+
+    // ---- 选品模块 ----
+    /** 上报商品深度验证信号（选品模块候选池数据源之一） */
+    upsertSelectionSignal(payload: {
+      external_product_id: string;
+      region: string;
+      platform?: string;
+      sold_count_inc_rate?: number;
+      author_count?: number;
+      top1_author_share?: number;
+      top3_author_share?: number;
+      comment_growth?: number;
+      author_adoption_growth?: number;
+      sales_series?: number[];
+      raw_excerpt?: Record<string, unknown>;
+    }) {
+      return request('POST', '/v1/selection/signals', payload, null);
+    },
+    /** 生成当日选品队列（幂等） */
+    generateSelectionQueue(payload: { queue_date?: string; p0_limit?: number }) {
+      return request('POST', '/v1/selection/queue/generate', payload, null) as Promise<{
+        queue_date: string;
+        candidate_count: number;
+        p0_count: number;
+      }>;
+    },
+    /** 查询当日/指定档位队列 */
+    listSelectionQueue(payload: { queue_date?: string; tier?: string }) {
+      return request(
+        'GET',
+        `/v1/selection/queue${buildQueryString(payload as Record<string, string | number | boolean | undefined>)}`,
+        null,
+        null,
+      ) as Promise<{ items: import('@/shared/types/messages').SelectionCandidate[] }>;
+    },
+    /** 对标/目标店铺列表 */
+    listWatchlistShops(payload: { shop_type?: string } = {}) {
+      return request(
+        'GET',
+        `/v1/watchlist-shops${buildQueryString(payload as Record<string, string | number | boolean | undefined>)}`,
+        null,
+        null,
+      ) as Promise<{ items: import('@/shared/types/messages').SelectionWatchlistShop[] }>;
+    },
+    /** 新增对标/目标店铺 */
+    createWatchlistShop(payload: {
+      fastmoss_shop_id: string;
+      shop_name?: string;
+      shop_type?: 'BENCHMARK' | 'TARGET';
+      region?: string;
+    }) {
+      return request(
+        'POST',
+        '/v1/watchlist-shops',
+        payload,
+        null,
+      ) as Promise<import('@/shared/types/messages').SelectionWatchlistShop>;
+    },
+    /** 删除对标/目标店铺 */
+    deleteWatchlistShop(shopId: string) {
+      return request(
+        'DELETE',
+        `/v1/watchlist-shops/${encodeURIComponent(shopId)}`,
+        null,
+        null,
+      ) as Promise<{ deleted: string }>;
+    },
+    /** 待深度验证的候选商品 */
+    listDeepVerifyTasks(payload: { limit?: number; stale_hours?: number } = {}) {
+      return request(
+        'GET',
+        `/v1/selection/deep-verify-tasks${buildQueryString(payload as Record<string, string | number | boolean | undefined>)}`,
+        null,
+        null,
+      ) as Promise<{ items: import('@/shared/types/messages').SelectionDeepVerifyTask[] }>;
     },
 
     // ---- 批次 ----

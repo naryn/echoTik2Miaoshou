@@ -11,6 +11,7 @@ import { useRouter } from 'vue-router';
 import { sendMsg } from '@/shared/messaging';
 import type { AttemptItem, BatchItem, CategoryNode, ClientMe, Paginated, TaskItem } from '@/shared/types';
 import { BATCH_STATUSES } from '@/shared/types';
+import { REGION_OPTIONS } from '@/shared/constants/regions';
 import type { MessageMap } from '@/shared/types/messages';
 import { refreshState, store } from '../store';
 import { classifyError, formatTime, statusBadgeClass, statusText, taskStatusText, uuid } from '../utils';
@@ -545,9 +546,6 @@ watch(isAdmin, async () => {
 
     <!-- ============ 批次列表层 ============ -->
     <template v-if="!detail">
-      <div v-if="isAdmin" class="alert-bar" style="background:#eff6ff;border-color:#bfdbfe;color:#1e40af">
-        管理员视图：展示所有账号的抓取批次，可跨客户端控制（开始/暂停/停止/失败重试/重新抓取）。
-      </div>
       <div class="card">
         <div class="form-row">
           <label>状态</label>
@@ -574,7 +572,7 @@ watch(isAdmin, async () => {
           <label>站点</label>
           <select v-model="listFilter.region">
             <option value="">全部</option>
-            <option v-for="r in ['US', 'UK', 'ID', 'MY', 'TH', 'VN', 'PH', 'SG']" :key="r" :value="r">{{ r }}</option>
+            <option v-for="r in REGION_OPTIONS" :key="r.value" :value="r.value">{{ r.label }}（{{ r.value }}）</option>
           </select>
           <span class="muted small">（仅本页内筛选）</span>
         </div>

@@ -24,6 +24,9 @@ export default defineConfig({
       'https://shop.tiktok.com/*',
       'http://localhost:8000/*',
       'http://localhost:8001/*',
+      // 本地开发服务端（设置页「开发」环境）
+      'http://localhost:9988/*',
+      'http://127.0.0.1:9988/*',
       // 全站图片收集：任意网页图片右上角上传按钮所需的下载权限
       '<all_urls>',
     ],

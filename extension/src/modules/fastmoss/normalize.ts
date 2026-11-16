@@ -57,6 +57,11 @@ const FIELD_ALIASES = {
   detailUrl: ['detail_url', 'detailUrl', 'product_url', 'productUrl', 'url', 'link'],
   rank: ['rank', 'ranking', 'rank_position', 'rankPosition', 'position', 'rank_no', 'rankNo'],
   region: ['region', 'country', 'country_code', 'countryCode', 'market'],
+  soldCountIncRate: ['sold_count_inc_rate', 'soldCountIncRate', 'growth_rate', 'growthRate', 'inc_rate', 'incRate'],
+  authorCount: ['author_count', 'authorCount', 'creator_count', 'creatorCount', 'affiliate_count', 'affiliateCount', 'influencer_count', 'influencerCount'],
+  totalAuthorCount: ['total_author_count', 'totalAuthorCount', 'total_creator_count', 'totalCreatorCount'],
+  launchTime: ['launch_time', 'launchTime', 'ctime', 'create_time', 'createTime', 'created_at', 'createdAt'],
+  videoList: ['video_list', 'videoList', 'aweme_list', 'awemeList'],
 } as const;
 
 /** 把未知值转成对象（数组取第一个元素） */
@@ -135,6 +140,34 @@ function pickString(obj: Record<string, unknown>, aliases: readonly string[]): s
 }
 
 /**
+ * 从视频榜条目的 video_list 计算 TOP1 / TOP3 达人销量占比（百分比）。
+ *
+ * video_list 平铺的是「该商品下每条视频带来的销量 + 达人 UID」，同一达人
+ * 可能有多条视频，先按达人聚合销量，再算头部占比——用于选品硬过滤第二条
+ * （TOP1 达人销量占比 <60%）与达人分散度打分。
+ */
+function computeAuthorShare(videoList: unknown): { top1: number; top3: number } | undefined {
+  if (!Array.isArray(videoList) || videoList.length === 0) return undefined;
+  const byAuthor = new Map<string, number>();
+  for (const video of videoList) {
+    const rec = asRecord(video);
+    if (!rec) continue;
+    const uid = pickString(rec, ['author_uid', 'authorUid', 'uid', 'author_id', 'authorId']);
+    const sold = parseMetric(pick(rec, ['sold_count', 'soldCount', 'sales', 'sold']));
+    if (!uid || !sold) continue;
+    byAuthor.set(uid, (byAuthor.get(uid) ?? 0) + sold.value);
+  }
+  if (byAuthor.size === 0) return undefined;
+  const values = Array.from(byAuthor.values());
+  const total = values.reduce((sum, v) => sum + v, 0);
+  if (total <= 0) return undefined;
+  const sorted = values.sort((a, b) => b - a);
+  const top1 = (sorted[0] / total) * 100;
+  const top3 = (sorted.slice(0, 3).reduce((sum, v) => sum + v, 0) / total) * 100;
+  return { top1, top3 };
+}
+
+/**
  * 判断一个对象是否像商品条目（必须能拿到商品 ID）
  * @param candidate 候选对象
  */
@@ -206,6 +239,29 @@ export function normalizeFastMossItem(
   const sales = parseMetric(pick(obj, FIELD_ALIASES.sales));
   const gmv = parseMetric(pick(obj, FIELD_ALIASES.gmv));
   const rankValue = parseMetric(pick(obj, FIELD_ALIASES.rank));
+  const incRate = parseMetric(pick(obj, FIELD_ALIASES.soldCountIncRate));
+  const authorCount = parseMetric(pick(obj, FIELD_ALIASES.authorCount));
+  const totalAuthorCount = parseMetric(pick(obj, FIELD_ALIASES.totalAuthorCount));
+  const launchTime = pickString(obj, FIELD_ALIASES.launchTime);
+  const authorShare = computeAuthorShare(pick(obj, FIELD_ALIASES.videoList));
+
+  // 选品模块需要的信号：增速 / 达人数 / 上架时间 / 达人销量拆分。
+  // 这些字段进入 RankEntry.metrics_json，供服务端选品打分复用。
+  const metrics: Record<string, unknown> = {};
+  if (price) metrics.price = price.value;
+  if (incRate) metrics.sold_count_inc_rate = incRate.value;
+  if (authorCount) metrics.author_count = authorCount.value;
+  if (totalAuthorCount) metrics.total_author_count = totalAuthorCount.value;
+  if (launchTime) metrics.launch_time = launchTime;
+  if (authorShare) {
+    metrics.top1_author_share = authorShare.top1;
+    metrics.top3_author_share = authorShare.top3;
+  }
+
+  // 上架时间是商品级属性，也写入 raw_excerpt（落到 product.raw_excerpt）
+  const rawExcerpt: Record<string, unknown> = {};
+  if (launchTime) rawExcerpt.launch_time = launchTime;
+
   return {
     external_product_id: id,
     region: pickString(obj, FIELD_ALIASES.region) ?? region,
@@ -222,7 +278,8 @@ export function normalizeFastMossItem(
     // 统一生成当前 TikTok Shop PDP 格式，避免 FastMoss 旧的 /view/product 链接。
     detail_url: buildDetailUrl(id, pickString(obj, FIELD_ALIASES.region) ?? region)
       ?? pickString(obj, FIELD_ALIASES.detailUrl),
-    metrics: price ? { price: price.value } : undefined,
+    metrics: Object.keys(metrics).length ? metrics : undefined,
+    raw_excerpt: Object.keys(rawExcerpt).length ? rawExcerpt : undefined,
     observed_at: new Date().toISOString(),
   };
 }

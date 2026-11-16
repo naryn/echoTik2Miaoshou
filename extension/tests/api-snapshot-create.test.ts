@@ -1,4 +1,10 @@
 import { describe, expect, it, vi } from 'vitest';
+
+// Node 测试环境没有扩展运行时，mock 掉版本头依赖
+vi.mock('wxt/browser', () => ({
+  browser: { runtime: { getManifest: () => ({ version: '0.2.0' }) } },
+}));
+
 import { createApiClient } from '../src/modules/api/client';
 
 describe('createSnapshot', () => {

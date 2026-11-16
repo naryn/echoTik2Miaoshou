@@ -14,7 +14,7 @@ import { sendMsg } from '@/shared/messaging';
 import type { ClientMe } from '@/shared/types';
 import type { MessageMap } from '@/shared/types/messages';
 import { DEFAULT_MIAOSHOU_SELECTORS } from '@/modules/miaoshou/adapter';
-import { outboxPending, storageGet, storageSet } from '@/modules/storage';
+import { DEV_SERVER_URL, FIXED_SERVER_URL, outboxPending, storageGet, storageSet } from '@/modules/storage';
 import { loadBehaviorConfig, loadExecConfig, refreshState, saveBehaviorConfig, saveExecConfig, setAuthToken, clearAuthToken, store } from '../store';
 import { classifyError, downloadText, formatTime } from '../utils';
 
@@ -55,6 +55,28 @@ const authResult = ref<string | null>(null);
 /** 插件更新检测 */
 const updateBusy = ref(false);
 const updateResult = ref<{ version: string; download_url: string; notes: string; update_available: boolean } | null>(null);
+
+// ---------------- 环境切换（正式 / 开发） ----------------
+/** 当前环境（prod=正式 / dev=本地开发） */
+const serverEnv = ref<'prod' | 'dev'>('prod');
+const envSwitching = ref(false);
+
+/**
+ * 切换服务环境：正式→内置生产地址，开发→本地项目服务端地址（localhost:9988）。
+ */
+async function switchServerEnv(env: 'prod' | 'dev'): Promise<void> {
+  envSwitching.value = true;
+  errorText.value = null;
+  try {
+    const r = await sendMsg('client.setServerEnv', { env });
+    serverEnv.value = env;
+    feedback.value = `已切换到${env === 'dev' ? '开发' : '正式'}环境：${r.base_url}（切换后新请求即时生效）。`;
+  } catch (e) {
+    errorText.value = classifyError(e).text;
+  } finally {
+    envSwitching.value = false;
+  }
+}
 
 /**
  * 保存并验证激活认证码；服务端按 token 返回角色（USER/ADMIN）
@@ -304,6 +326,7 @@ onMounted(async () => {
   };
   // 回填当前认证 Token，便于切换或退出
   authTokenEdit.value = (await storageGet('auth_token')) ?? '';
+  serverEnv.value = (await storageGet('server_env')) ?? 'prod';
   exec.value = await loadExecConfig();
   behavior.value = await loadBehaviorConfig();
   await Promise.all([loadMe(), checkEnv(), loadTiktokTabs(), loadDataStats(), loadDebugLogs()]);
@@ -329,6 +352,29 @@ onMounted(async () => {
         <button v-if="store.state?.authorized" class="act danger" @click="logoutAuth">退出授权</button>
       </div>
       <p v-if="authResult" class="small muted" style="margin-bottom: 0">{{ authResult }}</p>
+    </div>
+
+    <div class="card">
+      <h3>服务环境</h3>
+      <div class="form-row">
+        <label>环境</label>
+        <button
+          :class="serverEnv === 'prod' ? 'primary' : 'act'"
+          :disabled="envSwitching"
+          @click="switchServerEnv('prod')"
+        >正式</button>
+        <button
+          :class="serverEnv === 'dev' ? 'primary' : 'act'"
+          :disabled="envSwitching"
+          @click="switchServerEnv('dev')"
+        >开发</button>
+      </div>
+      <div class="small muted">
+        正式：<span class="mono">{{ FIXED_SERVER_URL }}</span>
+      </div>
+      <div class="small muted">
+        开发：<span class="mono">{{ DEV_SERVER_URL }}</span>（本地项目服务端地址）
+      </div>
     </div>
 
     <div class="card">
