@@ -14,6 +14,18 @@ from app.services.errors import ApiError, conflict, not_found
 BATCH_ACTIVE_STATUSES = {"RUNNING", "PAUSED", "WAITING_VERIFICATION", "RECOVERING"}
 BATCH_TERMINAL_STATUSES = {"COMPLETED", "COMPLETED_WITH_ERRORS", "CANCELLED"}
 
+
+def running_batch_conflict(db: Session, batch: CollectionBatch) -> CollectionBatch | None:
+    """查询同客户端下除当前批次外的其他占用中批次（用于 start/resume 互斥校验）。"""
+    return db.execute(
+        select(CollectionBatch).where(
+            CollectionBatch.client_id == batch.client_id,
+            CollectionBatch.status.in_(BATCH_ACTIVE_STATUSES),
+            CollectionBatch.batch_id != batch.batch_id,
+        )
+    ).scalars().first()
+
+
 # 任务终态：批次完成判定依据
 TASK_TERMINAL_STATUSES = {"SUCCESS", "SKIPPED", "FAILED", "UNKNOWN"}
 
@@ -220,13 +232,7 @@ def control_batch(db: Session, batch: CollectionBatch, action: str) -> Collectio
             return batch
         if batch.status == "CANCELLED":
             # 重新开始已停止批次：重置未完成任务后继续，避免另建批次丢失上下文
-            active = db.execute(
-                select(CollectionBatch).where(
-                    CollectionBatch.client_id == batch.client_id,
-                    CollectionBatch.status.in_(BATCH_ACTIVE_STATUSES),
-                    CollectionBatch.batch_id != batch.batch_id,
-                )
-            ).scalars().first()
+            active = running_batch_conflict(db, batch)
             if active is not None:
                 raise conflict("BATCH_ALREADY_ACTIVE", "已有进行中的批次，请先停止后再重新开始")
             restartable = {
@@ -267,6 +273,8 @@ def control_batch(db: Session, batch: CollectionBatch, action: str) -> Collectio
             return batch
         if batch.status not in {"READY", "PAUSED"}:
             raise conflict("INVALID_STATE", f"批次状态 {batch.status} 不允许 start")
+        if running_batch_conflict(db, batch) is not None:
+            raise conflict("BATCH_ALREADY_ACTIVE", "已有进行中的批次，请先停止后再开始")
         batch.status = "RUNNING"
         if batch.started_at is None:
             batch.started_at = now
@@ -281,6 +289,8 @@ def control_batch(db: Session, batch: CollectionBatch, action: str) -> Collectio
             return batch
         if batch.status != "PAUSED":
             raise conflict("INVALID_STATE", f"批次状态 {batch.status} 不允许 resume")
+        if running_batch_conflict(db, batch) is not None:
+            raise conflict("BATCH_ALREADY_ACTIVE", "已有进行中的批次，请先停止后再继续")
         batch.status = "RUNNING"
     elif action == "cancel":
         if batch.status in BATCH_TERMINAL_STATUSES:

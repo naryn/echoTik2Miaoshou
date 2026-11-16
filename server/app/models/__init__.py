@@ -3,6 +3,7 @@
 from app.models.orm import (
     AuthUser,
     Base,
+    CandidateProduct,
     Category,
     ClientHeartbeat,
     CollectedImage,
@@ -11,15 +12,18 @@ from app.models.orm import (
     CollectionTask,
     CollectorClient,
     Product,
+    ProductSignal,
     RankEntry,
     RankingPreset,
     RankSnapshot,
     TaskEvent,
+    WatchlistShop,
 )
 
 __all__ = [
     "AuthUser",
     "Base",
+    "CandidateProduct",
     "Category",
     "ClientHeartbeat",
     "CollectedImage",
@@ -28,8 +32,10 @@ __all__ = [
     "CollectionTask",
     "CollectorClient",
     "Product",
+    "ProductSignal",
     "RankEntry",
     "RankingPreset",
     "RankSnapshot",
     "TaskEvent",
+    "WatchlistShop",
 ]

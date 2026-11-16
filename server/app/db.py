@@ -103,6 +103,27 @@ def _ensure_auth_user_session_columns() -> None:
                     raise
 
 
+def _ensure_candidate_backfilled_column() -> None:
+    """为旧库 candidate_products 补充 backfilled 列（SQLite 无迁移框架，幂等执行）。"""
+    inspector = inspect(engine)
+    if "candidate_products" not in inspector.get_table_names():
+        return
+    existing = {col["name"] for col in inspector.get_columns("candidate_products")}
+    if "backfilled" in existing:
+        return
+    try:
+        with engine.begin() as conn:
+            conn.execute(
+                text(
+                    "ALTER TABLE candidate_products ADD COLUMN "
+                    "backfilled BOOLEAN NOT NULL DEFAULT 0"
+                )
+            )
+    except OperationalError as exc:
+        if "duplicate column name" not in str(exc).lower():
+            raise
+
+
 def init_db() -> None:
     """创建全部数据表并对旧库做兼容迁移（幂等，可重复调用）。"""
     from app.models import Base
@@ -113,3 +134,4 @@ def init_db() -> None:
     _ensure_source_platform_column("collection_batches")
     _ensure_source_platform_column("ranking_presets", "ix_ranking_presets_source_platform")
     _ensure_auth_user_session_columns()
+    _ensure_candidate_backfilled_column()

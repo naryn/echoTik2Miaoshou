@@ -19,6 +19,7 @@ from app.api import (
     routes_images,
     routes_pricing,
     routes_rank,
+    routes_selection,
     routes_tasks,
 )
 from app.api.deps import error_body, ok, set_request_id
@@ -30,6 +31,7 @@ from app.config import (
 )
 from app.db import init_db
 from app.services.errors import ApiError
+from app.services.scheduler import start_queue_scheduler
 
 # 客户端版本头：扩展每次请求都会带上自身版本号
 CLIENT_VERSION_HEADER = "X-Client-Version"
@@ -73,8 +75,9 @@ def is_client_version_ok(raw: str) -> bool:
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    """应用生命周期：启动时自动建表（幂等）。"""
+    """应用生命周期：启动时自动建表（幂等），并启动选品每日队列调度。"""
     init_db()
+    start_queue_scheduler()
     yield
 
 
@@ -184,6 +187,7 @@ def create_app() -> FastAPI:
     app.include_router(routes_admin.router)
     app.include_router(routes_images.router)
     app.include_router(routes_pricing.router)
+    app.include_router(routes_selection.router)
     return app
 
 

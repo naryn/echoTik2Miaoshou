@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session
 
 from app.config import ALLOWED_SOURCE_PLATFORMS, DEFAULT_SOURCE_PLATFORM
 from app.models import (
+    CandidateProduct,
     Category,
     CollectedImage,
     CollectionAttempt,
@@ -16,10 +17,12 @@ from app.models import (
     CollectionTask,
     CollectorClient,
     Product,
+    ProductSignal,
     RankEntry,
     RankingPreset,
     RankSnapshot,
     TaskEvent,
+    WatchlistShop,
 )
 
 
@@ -237,6 +240,38 @@ class CollectedImageCreateRequest(BaseModel):
     title: str = Field(default="", max_length=512)
     region: str = Field(default="", max_length=16)
     source_platform: SourcePlatform = Field(default=DEFAULT_SOURCE_PLATFORM, max_length=16)
+
+
+class WatchlistShopCreateRequest(BaseModel):
+    """对标/目标店铺创建请求。"""
+
+    fastmoss_shop_id: str = Field(min_length=1, max_length=128)
+    shop_name: str = Field(default="", max_length=256)
+    shop_type: str = Field(default="BENCHMARK", pattern="^(BENCHMARK|TARGET)$")
+    region: str = Field(default="", max_length=16)
+
+
+class SignalUpsertRequest(BaseModel):
+    """商品深度验证信号入库请求（详情页抓取上报）。"""
+
+    external_product_id: str = Field(min_length=1, max_length=64)
+    region: str = Field(min_length=1, max_length=16)
+    platform: str = Field(default="tiktok", max_length=16)
+    sold_count_inc_rate: float | str | None = None
+    author_count: int | None = None
+    top1_author_share: float | str | None = None
+    top3_author_share: float | str | None = None
+    comment_growth: float | str | None = None
+    author_adoption_growth: float | str | None = None
+    sales_series: list[float] | None = None
+    raw_excerpt: dict | None = None
+
+
+class QueueGenerateRequest(BaseModel):
+    """每日队列生成请求。"""
+
+    queue_date: str | None = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
+    p0_limit: int | None = Field(default=None, ge=1, le=100)
 
 
 # ---------- 序列化 ----------
@@ -466,3 +501,52 @@ def collected_image_out(image: CollectedImage, client_display_name: str = "") ->
         "status": image.status,
         "created_at": dt(image.created_at),
     }
+
+
+def watchlist_shop_out(s: WatchlistShop) -> dict:
+    """序列化对标/目标店铺。"""
+    return {
+        "shop_id": s.shop_id,
+        "client_id": s.client_id,
+        "shop_type": s.shop_type,
+        "fastmoss_shop_id": s.fastmoss_shop_id,
+        "shop_name": s.shop_name,
+        "region": s.region,
+        "created_at": dt(s.created_at),
+    }
+
+
+def signal_out(s: ProductSignal) -> dict:
+    """序列化商品深度验证信号。"""
+    return {
+        "signal_id": s.signal_id,
+        "client_id": s.client_id,
+        "product_id": s.product_id,
+        "observed_at": dt(s.observed_at),
+        "sold_count_inc_rate": s.sold_count_inc_rate,
+        "author_count": s.author_count,
+        "top1_author_share": s.top1_author_share,
+        "top3_author_share": s.top3_author_share,
+        "comment_growth": s.comment_growth,
+        "author_adoption_growth": s.author_adoption_growth,
+        "sales_series_json": s.sales_series_json,
+    }
+
+
+def candidate_out(c: CandidateProduct, product: Product | None = None) -> dict:
+    """序列化候选池/队列条目（可选携带商品信息）。"""
+    data = {
+        "candidate_id": c.candidate_id,
+        "client_id": c.client_id,
+        "product_id": c.product_id,
+        "source": c.source,
+        "queue_date": c.queue_date,
+        "tier": c.tier,
+        "hard_filter": c.hard_filter_json,
+        "score": c.score_json,
+        "backfilled": bool(c.backfilled),
+        "entered_at": dt(c.entered_at),
+    }
+    if product is not None:
+        data["product"] = product_out(product)
+    return data

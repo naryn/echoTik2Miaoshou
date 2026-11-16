@@ -39,3 +39,7 @@ PLUGIN_DOWNLOAD_URL = os.environ.get(
 
 # 接口最低可用的插件版本：低于该版本的请求一律返回 426 PLUGIN_UPDATE_REQUIRED
 MIN_CLIENT_VERSION = os.environ.get("MIN_CLIENT_VERSION", "0.1.5")
+
+# 选品每日队列定时调度：每天在本地时区该小时整点自动生成当日队列（覆盖每个活跃客户端）
+SELECTION_QUEUE_HOUR = int(os.environ.get("SELECTION_QUEUE_HOUR", "8"))
+SELECTION_QUEUE_TZ = os.environ.get("SELECTION_QUEUE_TZ", "Asia/Shanghai")

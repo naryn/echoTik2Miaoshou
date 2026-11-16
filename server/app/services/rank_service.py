@@ -21,6 +21,11 @@ from app.services.errors import ApiError, not_found
 SNAPSHOT_FINAL_STATUSES = {"COMPLETED", "PARTIAL", "FAILED"}
 
 
+def snapshot_id_prefix(ranking_type: str) -> str:
+    """快照 ID 前缀：店铺快照 pd_，其余榜单快照 bd_。"""
+    return "pd" if ranking_type == "shop" else "bd"
+
+
 def create_snapshot(
     db: Session,
     client_id: str,
@@ -44,6 +49,7 @@ def create_snapshot(
         return existing, False
 
     snapshot = RankSnapshot(
+        snapshot_id=new_id(snapshot_id_prefix(ranking_type)),
         client_id=client_id,
         request_id=request_id,
         region=region,

@@ -28,30 +28,28 @@ def test_batch_create_idempotent(client):
 
 
 def test_batch_single_active_constraint(client):
-    """存在进行中批次时拒绝新建，force 可绕过。"""
+    """单活跃批次互斥在 start 阶段校验：创建不受限，start 返回 409。"""
     ctx = register_client(client)
     snapshot_id, _ = _setup_products(client, ctx)
-    create_batch(client, ctx["headers"], "idem-a", snapshot_id=snapshot_id)
-    client.post(
-        f"/v1/batches/{_list_first_batch_id(client, ctx)}/start", headers=ctx["headers"]
-    )
+    first = create_batch(client, ctx["headers"], "idem-a", snapshot_id=snapshot_id)
+    client.post(f"/v1/batches/{first['batch_id']}/start", headers=ctx["headers"])
 
-    resp = client.post(
-        "/v1/batches",
-        json={"idempotency_key": "idem-b", "snapshot_id": snapshot_id},
-        headers=ctx["headers"],
-    )
+    second = create_batch(client, ctx["headers"], "idem-b", snapshot_id=snapshot_id)
+    assert second["created"] is True
+
+    resp = client.post(f"/v1/batches/{second['batch_id']}/start", headers=ctx["headers"])
     assert resp.status_code == 409
     assert resp.json()["error"]["code"] == "BATCH_ALREADY_ACTIVE"
 
+    # force 只影响创建，不绕过 start 的互斥
     forced = create_batch(client, ctx["headers"], "idem-c", snapshot_id=snapshot_id, force=True)
     assert forced["created"] is True
 
-
-def _list_first_batch_id(client, ctx) -> str:
-    """查询第一个批次 ID。"""
-    resp = client.get("/v1/batches", headers=ctx["headers"])
-    return resp.json()["data"]["items"][0]["batch_id"]
+    # 前一个批次停止后，新批次可以正常开始
+    client.post(f"/v1/batches/{first['batch_id']}/cancel", headers=ctx["headers"])
+    started = client.post(f"/v1/batches/{second['batch_id']}/start", headers=ctx["headers"])
+    assert started.status_code == 200
+    assert started.json()["data"]["status"] == "RUNNING"
 
 
 def test_exclude_already_successful(client):

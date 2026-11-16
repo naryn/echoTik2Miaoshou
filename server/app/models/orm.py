@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 from sqlalchemy import (
     JSON,
     BigInteger,
+    Boolean,
     DateTime,
     Float,
     ForeignKey,
@@ -315,3 +316,76 @@ class ClientHeartbeat(Base):
     active_batch_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     active_task_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     sync_pending_count: Mapped[int] = mapped_column(Integer, default=0)
+
+
+class WatchlistShop(Base):
+    """对标/目标店铺：对标店用于候选池汇入，目标店用于分店分发（模块二）。"""
+
+    __tablename__ = "watchlist_shops"
+    __table_args__ = (
+        UniqueConstraint("client_id", "shop_type", "fastmoss_shop_id", name="uq_watchlist_shop_client_type_shop"),
+        Index("ix_watchlist_shops_client", "client_id"),
+    )
+
+    shop_id: Mapped[str] = mapped_column(String(64), primary_key=True, default=lambda: new_id("ws"))
+    client_id: Mapped[str] = mapped_column(
+        ForeignKey("collector_clients.client_id"), nullable=False, index=True
+    )
+    shop_type: Mapped[str] = mapped_column(String(16), nullable=False, default="BENCHMARK")
+    fastmoss_shop_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    shop_name: Mapped[str] = mapped_column(String(256), default="")
+    region: Mapped[str] = mapped_column(String(16), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class ProductSignal(Base):
+    """商品深度验证信号（商品详情页抓取的一次观测）。
+
+    近 7 天销量曲线、达人销量分布、评论/达人采纳增长按 observed_at 存为
+    多条观测，供「≥3 观测点连续抬升」与「达人采纳是否在增加」的第二层校验。
+    """
+
+    __tablename__ = "product_signals"
+    __table_args__ = (
+        UniqueConstraint("client_id", "product_id", "observed_at", name="uq_product_signal_client_product_observed"),
+        Index("ix_product_signals_product", "product_id"),
+    )
+
+    signal_id: Mapped[str] = mapped_column(String(64), primary_key=True, default=lambda: new_id("sig"))
+    client_id: Mapped[str] = mapped_column(
+        ForeignKey("collector_clients.client_id"), nullable=False, index=True
+    )
+    product_id: Mapped[str] = mapped_column(ForeignKey("products.id"), nullable=False, index=True)
+    observed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    sold_count_inc_rate: Mapped[float | None] = mapped_column(Float, nullable=True)
+    author_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    top1_author_share: Mapped[float | None] = mapped_column(Float, nullable=True)
+    top3_author_share: Mapped[float | None] = mapped_column(Float, nullable=True)
+    comment_growth: Mapped[float | None] = mapped_column(Float, nullable=True)
+    author_adoption_growth: Mapped[float | None] = mapped_column(Float, nullable=True)
+    sales_series_json: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    raw_excerpt: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+
+
+class CandidateProduct(Base):
+    """候选池/当日队列条目：某商品在某队列日期的硬过滤结论、打分与档位。"""
+
+    __tablename__ = "candidate_products"
+    __table_args__ = (
+        UniqueConstraint("client_id", "product_id", "queue_date", name="uq_candidate_client_product_date"),
+        Index("ix_candidates_client_tier", "client_id", "tier"),
+    )
+
+    candidate_id: Mapped[str] = mapped_column(String(64), primary_key=True, default=lambda: new_id("cand"))
+    client_id: Mapped[str] = mapped_column(
+        ForeignKey("collector_clients.client_id"), nullable=False, index=True
+    )
+    product_id: Mapped[str] = mapped_column(ForeignKey("products.id"), nullable=False, index=True)
+    source: Mapped[str] = mapped_column(String(32), default="rank")
+    queue_date: Mapped[str] = mapped_column(String(16), nullable=False)
+    tier: Mapped[str] = mapped_column(String(16), default="P1")
+    hard_filter_json: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    score_json: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    # P0 不足每日下限时从硬指标全 PASS 的 P1 补入（未通过 is_emerging 的补位标记）
+    backfilled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    entered_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
