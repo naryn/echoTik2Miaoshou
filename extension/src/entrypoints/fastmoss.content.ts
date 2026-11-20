@@ -92,6 +92,10 @@ export default defineContentScript({
             try {
               return await runImageSearch(payload);
             } catch (e) {
+              void dlog('fastmoss', '角标图搜失败', {
+                url: location.href.slice(0, 160),
+                error: e instanceof Error ? e.message : String(e),
+              });
               showErrorToast(e instanceof Error ? e.message : String(e));
               throw e;
             }

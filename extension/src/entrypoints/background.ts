@@ -2496,61 +2496,70 @@ export default defineBackground(() => {
         getApi().productRankHistory(payload.product_id),
       ),
       'fastmoss.imageSearch': wrapHandler<'fastmoss.imageSearch'>(async (payload) => {
-        const url = payload.source_url?.trim();
-        if (!url) throw new Error('缺少图片地址');
-        const resp = await fetch(url, { credentials: 'omit', cache: 'no-store' });
-        if (!resp.ok) throw new Error(`图片下载失败(${resp.status})`);
-        const bytes = new Uint8Array(await resp.arrayBuffer());
-        const mime = validateImageSearchBytes(bytes);
-        const req = {
-          content_base64: bytesToBase64(bytes),
-          mime,
-          filename: imageSearchFileName(mime),
-        };
-        // 复用已打开的搜索页标签；没有则新开前台标签（后台标签可能被冻结导致脚本不注入）
-        const tabs = await browser.tabs.query({ url: ['https://www.fastmoss.com/*'] });
-        const searchTab = tabs.find((t) => t.id != null && /\/e-commerce\/search/.test(t.url ?? ''));
-        let tabId: number;
-        if (searchTab?.id != null) {
-          tabId = searchTab.id;
-          const detail = await browser.tabs.get(tabId).catch(() => null);
-          if (detail?.discarded) await browser.tabs.reload(tabId);
-          // 图搜结果态会收起上传面板（「图搜同款」入口消失）；缺少跨境店筛选时
-          // 也回到预置筛选的入口页，保证角标搜图结果限定跨境店铺
-          const tabUrl = searchTab.url ?? '';
-          if (/img_search_img_url=|txt_search_img_words=/.test(tabUrl) || !hasCrossBorderFilter(tabUrl)) {
-            await browser.tabs.update(tabId, { url: IMAGE_SEARCH_ENTRY_URL });
-          }
-          await browser.tabs.update(tabId, { active: true });
-          await waitTabLoaded(tabId);
-        } else {
-          const created = await browser.tabs.create({ url: IMAGE_SEARCH_ENTRY_URL, active: true });
-          if (created.id == null) throw new Error('打开 FastMoss 搜索页失败');
-          tabId = created.id;
-          await waitTabLoaded(tabId, 30_000);
-        }
         try {
-          await sendMsg('fastmoss.runImageSearch', req, tabId);
-        } catch (e) {
-          if (!isMissingReceiver(e)) throw e;
-          // content script 未就绪（扩展重载/标签休眠）：刷新后重试
-          await browser.tabs.reload(tabId);
-          await waitTabLoaded(tabId);
-          let lastError: unknown = e;
-          for (let i = 0; i < 6; i++) {
-            try {
-              await sendMsg('fastmoss.runImageSearch', req, tabId);
-              lastError = null;
-              break;
-            } catch (err) {
-              lastError = err;
-              if (!isMissingReceiver(err)) throw err;
-              await new Promise((r) => setTimeout(r, 600));
+          const url = payload.source_url?.trim();
+          if (!url) throw new Error('缺少图片地址');
+          const resp = await fetch(url, { credentials: 'omit', cache: 'no-store' });
+          if (!resp.ok) throw new Error(`图片下载失败(${resp.status})`);
+          const bytes = new Uint8Array(await resp.arrayBuffer());
+          const mime = validateImageSearchBytes(bytes);
+          const req = {
+            content_base64: bytesToBase64(bytes),
+            mime,
+            filename: imageSearchFileName(mime),
+          };
+          // 复用已打开的搜索页标签；没有则新开前台标签（后台标签可能被冻结导致脚本不注入）
+          const tabs = await browser.tabs.query({ url: ['https://www.fastmoss.com/*'] });
+          const searchTab = tabs.find((t) => t.id != null && /\/e-commerce\/search/.test(t.url ?? ''));
+          let tabId: number;
+          if (searchTab?.id != null) {
+            tabId = searchTab.id;
+            const detail = await browser.tabs.get(tabId).catch(() => null);
+            if (detail?.discarded) await browser.tabs.reload(tabId);
+            // 图搜结果态会收起上传面板（「图搜同款」入口消失）；缺少跨境店筛选时
+            // 也回到预置筛选的入口页，保证角标搜图结果限定跨境店铺
+            const tabUrl = searchTab.url ?? '';
+            if (/img_search_img_url=|txt_search_img_words=/.test(tabUrl) || !hasCrossBorderFilter(tabUrl)) {
+              await browser.tabs.update(tabId, { url: IMAGE_SEARCH_ENTRY_URL });
             }
+            await browser.tabs.update(tabId, { active: true });
+            await waitTabLoaded(tabId);
+          } else {
+            const created = await browser.tabs.create({ url: IMAGE_SEARCH_ENTRY_URL, active: true });
+            if (created.id == null) throw new Error('打开 FastMoss 搜索页失败');
+            tabId = created.id;
+            await waitTabLoaded(tabId, 30_000);
           }
-          if (lastError) throw lastError;
+          try {
+            await sendMsg('fastmoss.runImageSearch', req, tabId);
+          } catch (e) {
+            if (!isMissingReceiver(e)) throw e;
+            // content script 未就绪（扩展重载/标签休眠）：刷新后重试
+            await browser.tabs.reload(tabId);
+            await waitTabLoaded(tabId);
+            let lastError: unknown = e;
+            for (let i = 0; i < 6; i++) {
+              try {
+                await sendMsg('fastmoss.runImageSearch', req, tabId);
+                lastError = null;
+                break;
+              } catch (err) {
+                lastError = err;
+                if (!isMissingReceiver(err)) throw err;
+                await new Promise((r) => setTimeout(r, 600));
+              }
+            }
+            if (lastError) throw lastError;
+          }
+          return { tab_id: tabId };
+        } catch (e) {
+          // 偶发失败现场难复现：落日志供管理台「日志」页排查
+          await dlog('fastmoss', '角标图搜失败', {
+            source_url: payload.source_url?.slice(0, 200),
+            error: e instanceof Error ? e.message : String(e),
+          });
+          throw e;
         }
-        return { tab_id: tabId };
       }),
       'batch.list': wrapHandler<'batch.list'>(async (payload) => getApi().listBatches(payload ?? {})),
       'batch.get': wrapHandler<'batch.get'>(async (payload) => getApi().getBatchDetail(payload.batch_id)),
