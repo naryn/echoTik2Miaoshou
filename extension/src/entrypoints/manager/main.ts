@@ -13,6 +13,7 @@ import ProductList from './pages/ProductList.vue';
 import BatchTasks from './pages/BatchTasks.vue';
 import AttemptLog from './pages/AttemptLog.vue';
 import Settings from './pages/Settings.vue';
+import Pricing from './pages/Pricing.vue';
 import { initStore, store } from './store';
 import './style.css';
 
@@ -26,6 +27,7 @@ const router = createRouter({
     { path: '/shop', name: 'shop', component: ShopCollector, meta: { title: '店铺抓取' } },
     { path: '/ranking-history', name: 'ranking-history', component: RankingHistory, meta: { title: '历史榜单' } },
     { path: '/products', name: 'products', component: ProductList, meta: { title: '商品列表' } },
+    { path: '/pricing', name: 'pricing', component: Pricing, meta: { title: '定价' } },
     { path: '/tasks', name: 'tasks', component: BatchTasks, meta: { title: '任务' } },
     { path: '/logs', name: 'logs', component: AttemptLog, meta: { title: '日志' } },
     { path: '/settings', name: 'settings', component: Settings, meta: { title: '设置' } },

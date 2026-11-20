@@ -30,6 +30,7 @@ const navRoutes = computed(() => [
   { to: '/shop', label: '店铺抓取' },
   { to: '/ranking-history', label: '历史榜单' },
   { to: '/products', label: '商品列表' },
+  { to: '/pricing', label: '定价' },
   { to: '/tasks', label: '任务' },
   { to: '/logs', label: '日志' },
   { to: '/settings', label: '设置' },
