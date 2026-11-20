@@ -25,6 +25,10 @@ export interface DetailSignal {
   comment_growth?: number;
   author_adoption_growth?: number;
   sales_series?: number[];
+  /** FastMoss 数据总览选择「近7天」后的总销量。 */
+  seven_day_sales?: number;
+  /** 营销策略 → 成交渠道占比 → 商品卡（0-100）。 */
+  product_card_share?: number;
   raw_excerpt?: Record<string, unknown>;
 }
 
@@ -78,6 +82,66 @@ function roundPercent(n: number): number {
   return Math.round(n * 100) / 100;
 }
 
+/** FastMoss 字段会随前端版本变化，按常见字段名读取百分比。 */
+function readPercent(record: Record<string, unknown>): number | undefined {
+  for (const key of [
+    'percentage', 'percent', 'share', 'ratio', 'rate', 'proportion',
+    'sold_count_rate', 'sale_count_rate', 'sales_rate', 'value',
+  ]) {
+    const value = toNum(record[key]);
+    if (value === undefined) continue;
+    // 有些接口用 0-1 小数，有些直接返回百分数。
+    return roundPercent(value > 0 && value <= 1 ? value * 100 : value);
+  }
+  return undefined;
+}
+
+/**
+ * 从 overview 的未知嵌套结构里找「商品卡」渠道占比。
+ * 同时兼容中文标签、英文标签和常见的 product_card/goods_card 字段。
+ */
+function findProductCardShare(value: unknown, depth = 0): number | undefined {
+  if (depth > 8 || value == null) return undefined;
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      const found = findProductCardShare(item, depth + 1);
+      if (found !== undefined) return found;
+    }
+    return undefined;
+  }
+  if (typeof value !== 'object') return undefined;
+  const record = value as Record<string, unknown>;
+
+  for (const [key, raw] of Object.entries(record)) {
+    if (!/product.?card|goods.?card|商品卡/i.test(key)) continue;
+    const direct = toNum(raw);
+    if (
+      direct !== undefined
+      && (/share|ratio|rate|percent|proportion|占比/i.test(key) || /^(?:product|goods).?card$/i.test(key))
+    ) {
+      return roundPercent(direct > 0 && direct <= 1 ? direct * 100 : direct);
+    }
+    if (raw && typeof raw === 'object') {
+      const nested = readPercent(raw as Record<string, unknown>);
+      if (nested !== undefined) return nested;
+    }
+  }
+
+  const label = [record.name, record.label, record.title, record.type_name, record.channel_name, record.source_name]
+    .filter((part): part is string => typeof part === 'string')
+    .join(' ');
+  if (/product\s*card|goods\s*card|商品卡/i.test(label)) {
+    const found = readPercent(record);
+    if (found !== undefined) return found;
+  }
+
+  for (const child of Object.values(record)) {
+    const found = findProductCardShare(child, depth + 1);
+    if (found !== undefined) return found;
+  }
+  return undefined;
+}
+
 /** unix 秒 → 服务端可解析的 yyyy-MM-dd HH:mm:ss（UTC） */
 function unixToDateTime(ts: number): string {
   const d = new Date(ts * 1000);
@@ -106,6 +170,7 @@ export function normalizeDetailSignals(
   let totalSold: number | undefined;
   const authorSolds: number[] = [];
   let chartList: Record<string, unknown>[] = [];
+  let overviewPriority = -1;
   let launchTs: number | undefined;
   let reviewCount: number | undefined;
 
@@ -128,14 +193,20 @@ export function normalizeDetailSignals(
 
     // 概览：商品总销量 + 达人总数 + 每日曲线（销量 / 达人采纳）
     if (url.includes('/api/goods/v3/overview')) {
+      const dType = new URL(url, 'https://www.fastmoss.com').searchParams.get('d_type');
+      // 页面初始常先发 d_type=28，随后点击「近7天」发 d_type=7；必须让后者覆盖前者。
+      const priority = dType === '7' ? 2 : 1;
+      if (priority < overviewPriority) continue;
+      overviewPriority = priority;
       const overview = record.overview as Record<string, unknown> | undefined;
       if (overview) {
-        totalSold ??= toNum(overview.sold_count);
+        totalSold = toNum(overview.sold_count) ?? totalSold;
         signal.author_count ??= toNum(overview.author_count);
       }
       if (Array.isArray(record.chart_list)) {
         chartList = record.chart_list as Record<string, unknown>[];
       }
+      signal.product_card_share = findProductCardShare(record) ?? signal.product_card_share;
       continue;
     }
 
@@ -157,6 +228,10 @@ export function normalizeDetailSignals(
     .map((d) => toNum(d.sold_count))
     .filter((n): n is number => n !== undefined);
   if (series.length) signal.sales_series = series;
+  // capture 流程会先明确切到 d_type=7，因此 overview.sold_count 即近 7 天销量。
+  // 若接口未给 overview 汇总，则用每日增量曲线合计兜底。
+  signal.seven_day_sales = totalSold
+    ?? (series.length ? series.reduce((sum, value) => sum + value, 0) : undefined);
 
   // 达人采纳增长：近 7 天新增带货达人数合计
   const incAuthors = chartList
@@ -182,6 +257,8 @@ export function normalizeDetailSignals(
   const rawExcerpt: Record<string, unknown> = {};
   if (launchTs !== undefined) rawExcerpt.launch_time = unixToDateTime(launchTs);
   if (reviewCount !== undefined) rawExcerpt.review_count = reviewCount;
+  if (signal.seven_day_sales !== undefined) rawExcerpt.seven_day_sales = signal.seven_day_sales;
+  if (signal.product_card_share !== undefined) rawExcerpt.product_card_share = signal.product_card_share;
   if (Object.keys(rawExcerpt).length) signal.raw_excerpt = rawExcerpt;
 
   return signal;
@@ -194,6 +271,8 @@ export function normalizeDetailSignals(
 export function hasUsableDetailSignal(signal: DetailSignal): boolean {
   return (
     (signal.sales_series !== undefined && signal.sales_series.length >= 3)
+    || signal.seven_day_sales !== undefined
+    || signal.product_card_share !== undefined
     || signal.top1_author_share !== undefined
     || signal.author_adoption_growth !== undefined
     || signal.raw_excerpt?.launch_time !== undefined

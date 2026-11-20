@@ -18,6 +18,7 @@ from app.services.selection_service import (
     score_signal,
 )
 from tests.conftest import register_client
+from app.models import CandidateProduct, Product
 
 
 def _now() -> datetime:
@@ -28,6 +29,8 @@ def _now() -> datetime:
 def _signal(**overrides) -> CandidateSignal:
     """构造一个「全部落在保留区间」的基准信号。"""
     base = dict(
+        seven_day_sales=80.0,
+        product_card_share=75.0,
         sold_count_inc_rate=80.0,
         top1_author_share=30.0,
         top3_author_share=55.0,
@@ -42,6 +45,20 @@ def _signal(**overrides) -> CandidateSignal:
 
 
 # ---------- 硬过滤：增速 ----------
+
+
+def test_seven_day_sales_below_30_is_rejected():
+    assert hard_filter(_signal(seven_day_sales=29.0), _now())["status"] == HARD_REJECT
+
+
+def test_product_card_share_below_60_is_rejected():
+    assert hard_filter(_signal(product_card_share=59.99), _now())["status"] == HARD_REJECT
+
+
+def test_detail_thresholds_at_boundary_pass():
+    result = hard_filter(_signal(seven_day_sales=30.0, product_card_share=60.0), _now())
+    assert result["status"] == HARD_PASS
+    assert result["metrics"] == {"seven_day_sales": 30.0, "product_card_share": 60.0}
 
 
 def test_growth_stale_is_rejected():
@@ -227,6 +244,8 @@ def _good_signal() -> dict:
     return {
         "external_product_id": "900001",
         "region": "US",
+        "seven_day_sales": 80.0,
+        "product_card_share": 75.0,
         "sold_count_inc_rate": 80.0,
         "author_count": 50,
         "top1_author_share": 30.0,
@@ -262,6 +281,12 @@ def test_watchlist_shop_crud_and_isolation(client):
 
 def test_signal_ingest_generate_and_list_queue(client):
     ctx = register_client(client)
+    _create_rank_entry(
+        client,
+        ctx["headers"],
+        external_product_id="900001",
+        rank_position=1,
+    )
 
     resp = client.post("/v1/selection/signals", json=_good_signal(), headers=ctx["headers"])
     assert resp.status_code == 200, resp.text
@@ -275,6 +300,11 @@ def test_signal_ingest_generate_and_list_queue(client):
     assert len(items) == 1
     assert items[0]["tier"] == TIER_P0
     assert items[0]["product"]["external_product_id"] == "900001"
+    assert items[0]["product"]["shop_name"] == "对标店"
+    assert items[0]["hard_filter"]["metrics"] == {
+        "seven_day_sales": 80.0,
+        "product_card_share": 75.0,
+    }
 
 
 def test_queue_generate_is_idempotent(client):
@@ -334,7 +364,7 @@ def _create_rank_entry(
     assert resp.status_code == 200, resp.text
 
 
-def test_deep_verify_tasks_skip_fresh_signals(client):
+def test_deep_verify_tasks_only_skip_complete_fresh_signals(client):
     ctx = register_client(client)
     _create_rank_entry(
         client, ctx["headers"], external_product_id="700001", rank_position=1
@@ -352,7 +382,18 @@ def test_deep_verify_tasks_skip_fresh_signals(client):
         "700002": 2,
     }
 
-    # 已采集深度验证信号的商品不再作为任务返回
+    # 只有旧评分字段、缺少两项硬指标的部分信号仍须重新验证。
+    partial_signal = _good_signal()
+    partial_signal["external_product_id"] = "700001"
+    partial_signal.pop("seven_day_sales")
+    partial_signal.pop("product_card_share")
+    client.post("/v1/selection/signals", json=partial_signal, headers=ctx["headers"])
+    tasks = client.get(
+        "/v1/selection/deep-verify-tasks", headers=ctx["headers"]
+    ).json()["data"]["items"]
+    assert {t["external_product_id"] for t in tasks} == {"700001", "700002"}
+
+    # 两项硬指标均已采集的完整新鲜信号才不再作为任务返回。
     signal = _good_signal()
     signal["external_product_id"] = "700001"
     client.post("/v1/selection/signals", json=signal, headers=ctx["headers"])
@@ -418,4 +459,47 @@ def test_queue_excludes_rejected_by_default(client):
         "/v1/selection/queue", params={"tier": TIER_REJECTED}, headers=ctx["headers"]
     ).json()["data"]["items"]
     assert {i["product"]["external_product_id"] for i in rejected} == {"900002"}
+
+
+def test_queue_defaults_to_latest_date_and_loads_more_than_sqlite_variable_limit(
+    client, db_session
+):
+    """默认只读最新队列，且 1000+ 商品不会触发 SQLite too many SQL variables。"""
+    ctx = register_client(client, "install-large-selection")
+    products = [
+        Product(platform="tiktok", region="MX", external_product_id=f"large-{i}")
+        for i in range(1100)
+    ]
+    db_session.add_all(products)
+    db_session.flush()
+    db_session.add_all(
+        [
+            CandidateProduct(
+                client_id=ctx["client_id"],
+                product_id=product.id,
+                queue_date="2026-11-16",
+                tier=TIER_P1,
+            )
+            for product in products
+        ]
+    )
+    old_product = Product(platform="tiktok", region="MX", external_product_id="old-day")
+    db_session.add(old_product)
+    db_session.flush()
+    db_session.add(
+        CandidateProduct(
+            client_id=ctx["client_id"],
+            product_id=old_product.id,
+            queue_date="2026-11-15",
+            tier=TIER_P1,
+        )
+    )
+    db_session.commit()
+
+    response = client.get("/v1/selection/queue", headers=ctx["headers"])
+    assert response.status_code == 200, response.text
+    items = response.json()["data"]["items"]
+    assert len(items) == 1100
+    assert {item["queue_date"] for item in items} == {"2026-11-16"}
+    assert all(item.get("product") for item in items)
 

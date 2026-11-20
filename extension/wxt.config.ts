@@ -13,7 +13,7 @@ export default defineConfig({
     version: '0.2.0',
     description: 'EchoTik 榜单采集并联动 TikTok/妙手 ERP 的浏览器端工具',
     minimum_chrome_version: '120',
-    permissions: ['storage', 'tabs', 'scripting', 'alarms', 'notifications'],
+    permissions: ['storage', 'tabs', 'scripting', 'alarms', 'notifications', 'system.display'],
     host_permissions: [
       'https://echotik.live/*',
       'https://*.echotik.live/*',

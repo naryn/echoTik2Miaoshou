@@ -40,6 +40,12 @@ import {
   parseDetailTarget,
   type CapturedDetail,
 } from '@/modules/fastmoss/detail';
+import {
+  IMAGE_SEARCH_ENTRY_URL,
+  hasCrossBorderFilter,
+  imageSearchFileName,
+  validateImageSearchBytes,
+} from '@/modules/fastmoss/image-search';
 import { createRankingAdapter, resolveSource, type RankingTransports } from '@/modules/ranking/registry';
 import { RANKING_SOURCE_META, sourceMeta } from '@/modules/ranking/sources';
 import { ensureSingleTikTokTab, clearWorkerTabIfMatches, resolveDetailUrl } from '@/modules/tiktok/tab-manager';
@@ -79,6 +85,15 @@ const MAX_IMAGE_UPLOAD_BYTES = 8 * 1024 * 1024;
 function yesterdayDate(): string {
   const date = new Date();
   date.setDate(date.getDate() - 1);
+  const month = String(date.getMonth() + 1).padStart(2, '0');
+  const day = String(date.getDate()).padStart(2, '0');
+  return `${date.getFullYear()}-${month}-${day}`;
+}
+
+/** 按浏览器本地日历返回 N 天前，供新品榜滚动窗口使用。 */
+function dateDaysAgo(days: number): string {
+  const date = new Date();
+  date.setDate(date.getDate() - days);
   const month = String(date.getMonth() + 1).padStart(2, '0');
   const day = String(date.getDate()).padStart(2, '0');
   return `${date.getFullYear()}-${month}-${day}`;
@@ -153,8 +168,8 @@ export default defineBackground(() => {
   const detailCapturedRecently = new Map<string, number>();
 
   // ---------------- 顶层同步注册所有监听器（MV3 硬性要求） ----------------
-  browser.runtime.onInstalled.addListener((details) => {
-    void handleInstalled(details.reason);
+  browser.runtime.onInstalled.addListener(() => {
+    void handleInstalled();
   });
   browser.runtime.onStartup.addListener(() => {
     void reconcile('onStartup');
@@ -216,16 +231,13 @@ export default defineBackground(() => {
   }
 
   /**
-   * 安装/更新处理：生成 install_id，并尝试用已填写的 auth token 绑定账号身份
-   * @param reason onInstalled 原因
+   * 安装/更新处理：生成 install_id，并尝试用已填写的 auth token 绑定账号身份。
+   * 不主动打开任何第三方页面，避免安装后打断用户当前浏览。
    */
-  async function handleInstalled(reason: string): Promise<void> {
+  async function handleInstalled(): Promise<void> {
     await storageSet('extension_version', EXT_VERSION);
     await ensureInstallId();
     await refreshAuthIdentity().catch(() => null);
-    if (reason === 'install') {
-      await browser.tabs.create({ url: 'https://echotik.live/' }).catch(() => undefined);
-    }
   }
 
   /** 是否“账号已在其他设备登录”错误 */
@@ -1381,6 +1393,75 @@ export default defineBackground(() => {
   }
 
   /**
+   * 明确把数据总览切到「近7天」。FastMoss 详情页默认可能仍请求 d_type=28，
+   * 只看标签文案不足以保证接口周期正确。
+   */
+  async function selectFastMossSevenDayOverview(tabId: number): Promise<void> {
+    try {
+      await browser.scripting.executeScript({
+        target: { tabId },
+        func: () => {
+          const candidates = Array.from(document.querySelectorAll<HTMLElement>('button, [role="button"], div, span'))
+            .filter((el) => (el.textContent ?? '').trim() === '近7天');
+          const target = candidates.sort((a, b) => a.getBoundingClientRect().width - b.getBoundingClientRect().width)[0];
+          target?.click();
+          return Boolean(target);
+        },
+      });
+      await new Promise((r) => setTimeout(r, 2_500));
+    } catch {
+      // 页面结构变化时仍继续读取已捕获接口，缺字段会在服务端标为 P1 待观察。
+    }
+  }
+
+  /** 从已渲染的中文详情页兜底读取两个硬过滤指标。 */
+  async function readRenderedSelectionMetrics(
+    tabId: number,
+  ): Promise<{ seven_day_sales?: number; product_card_share?: number }> {
+    try {
+      const results = await browser.scripting.executeScript({
+        target: { tabId },
+        func: () => {
+          const text = document.body?.innerText ?? '';
+          const number = (raw?: string): number | undefined => {
+            if (!raw) return undefined;
+            const cleaned = raw.replaceAll(',', '').trim();
+            const value = Number(cleaned.replace(/[^\d.\-]/g, ''));
+            if (!Number.isFinite(value)) return undefined;
+            if (/万/.test(cleaned)) return value * 10_000;
+            if (/k/i.test(cleaned)) return value * 1_000;
+            return value;
+          };
+
+          const channelStart = text.indexOf('成交渠道占比');
+          const channelEnd = text.indexOf('成交占比', channelStart + 6);
+          const channelText = channelStart >= 0
+            ? text.slice(channelStart, channelEnd > channelStart ? channelEnd : channelStart + 1_500)
+            : '';
+          const cardMatch = channelText.match(/商品卡\s*([\d.]+)%\s*([\d,.万kK+-]+)/);
+
+          const overviewStart = text.indexOf('\n概览\n', Math.max(channelEnd, 0));
+          const overviewText = overviewStart >= 0 ? text.slice(overviewStart, overviewStart + 500) : '';
+          const overviewMatch = overviewText.match(/概览\s*([\d,.万kK+-]+)/);
+
+          // 概览尚未渲染时，成交渠道三行销量之和就是同一周期的总销量。
+          const channelSales = Array.from(channelText.matchAll(/(?:商品卡|店铺自营号|达人带货)\s*[\d.]+%\s*([\d,.万kK+-]+)/g))
+            .map((match) => number(match[1]))
+            .filter((value): value is number => value !== undefined);
+          return {
+            seven_day_sales: number(overviewMatch?.[1])
+              ?? (channelSales.length ? channelSales.reduce((sum, value) => sum + value, 0) : undefined),
+            product_card_share: number(cardMatch?.[1]),
+          };
+        },
+      });
+      return results[0]?.result ?? {};
+    } catch {
+      return {};
+    }
+  }
+
+  /**
    * 采集 FastMoss 详情页的深度验证信号并上报（选品模块数据源之一）。
    * @param tabId 指定标签页（缺省自动查找 FastMoss 详情页 tab）
    * @param productId 指定商品 ID（缺省从 tab URL 解析）
@@ -1406,8 +1487,11 @@ export default defineBackground(() => {
     }
 
     const resolvedId = productId ?? parseDetailTarget(tab.url ?? '').productId;
-    // 自动采集：先滚动触发懒加载，再读取，确保达人占比等字段齐全
-    if (scrollFirst) await scrollFastMossDetail(tab.id);
+    // 自动采集：先切到近 7 天，再滚动触发营销策略/概览懒加载。
+    if (scrollFirst) {
+      await selectFastMossSevenDayOverview(tab.id);
+      await scrollFastMossDetail(tab.id);
+    }
     // 读取捕获到的详情接口（含 fullBody），可能因 content script 未就绪而失败
     const raw = await sendMsg('fastmoss.readCapturedCalls', undefined, tab.id)
       .catch(() => ({ calls: [] as import('@/shared/types/messages').FastMossCapturedCall[] }));
@@ -1421,8 +1505,23 @@ export default defineBackground(() => {
     if (!region) throw new Error('未能识别站点，请确认已打开 FastMoss 商品详情页');
 
     const signal = normalizeDetailSignals(calls, resolvedId, region);
-    const usable = hasUsableDetailSignal(signal);
-    if (usable) await getApi().upsertSelectionSignal(signal);
+    const rendered = await readRenderedSelectionMetrics(tab.id);
+    signal.seven_day_sales ??= rendered.seven_day_sales;
+    signal.product_card_share ??= rendered.product_card_share;
+    if (signal.seven_day_sales !== undefined || signal.product_card_share !== undefined) {
+      signal.raw_excerpt = {
+        ...(signal.raw_excerpt ?? {}),
+        ...(signal.seven_day_sales === undefined ? {} : { seven_day_sales: signal.seven_day_sales }),
+        ...(signal.product_card_share === undefined ? {} : { product_card_share: signal.product_card_share }),
+      };
+    }
+    const hasSignal = hasUsableDetailSignal(signal);
+    if (hasSignal) await getApi().upsertSelectionSignal(signal);
+    // 选品流水线只有拿齐两项新增硬过滤指标才算本商品验证完成；
+    // 其它旧信号仍照常入库，供原有增速/达人/上架时间评分使用。
+    const usable = hasSignal
+      && signal.seven_day_sales !== undefined
+      && signal.product_card_share !== undefined;
     return { external_product_id: resolvedId, usable };
   }
 
@@ -1449,13 +1548,26 @@ export default defineBackground(() => {
 
   /** 确保存在一个 FastMoss 榜单页；没有则在后台打开榜单页 */
   async function ensureFastMossRankTab(): Promise<number> {
+    const boardUrl = new URL('https://www.fastmoss.com/zh/e-commerce/newProducts');
+    boardUrl.searchParams.set('region', 'MX');
+    boardUrl.searchParams.set('page', '1');
+    boardUrl.searchParams.set('l1_cid', '10');
+    boardUrl.searchParams.set('is_cross_border', '1');
+    boardUrl.searchParams.set('pagesize', '10');
+    boardUrl.searchParams.set('columnKey', '1');
+    boardUrl.searchParams.set('field', 'sold_count_show');
+    boardUrl.searchParams.set('order', '1,2');
+    boardUrl.searchParams.set('start_date', dateDaysAgo(7));
+    boardUrl.searchParams.set('end_date', dateDaysAgo(0));
     const existing = await findRankingTab('FASTMOSS');
     if (existing?.id) {
+      await browser.tabs.update(existing.id, { url: boardUrl.href });
       await waitTabLoaded(existing.id, 30_000);
+      await new Promise((r) => setTimeout(r, 2_500));
       return existing.id;
     }
     const created = await browser.tabs.create({
-      url: 'https://www.fastmoss.com/zh/e-commerce/saleslist',
+      url: boardUrl.href,
       active: false,
     });
     if (!created.id) throw new Error('无法打开 FastMoss 榜单页');
@@ -1464,42 +1576,69 @@ export default defineBackground(() => {
     return created.id;
   }
 
+  /** 验证出现时把专用详情标签页切到前台，便于用户直接完成滑块。 */
+  async function focusDetailVerificationTab(tabId: number): Promise<void> {
+    const tab = await browser.tabs.update(tabId, { active: true }).catch(() => null);
+    if (tab?.windowId != null) {
+      await browser.windows.update(tab.windowId, { focused: true }).catch(() => undefined);
+    }
+  }
+
   /**
-   * 后台标签页打开商品详情页采集深度验证信号，采集完即关闭。
+   * 检查当前详情页验证状态；出现验证时聚焦并暂停，验证通过后原地继续。
+   */
+  async function awaitDetailVerification(tabId: number, externalProductId: string): Promise<void> {
+    let focused = false;
+    const ready = await awaitFastMossClear(tabId, (reason) => {
+      if (reason === 'WAITING_VERIFICATION') {
+        patchPipeline({
+          label: '等待人工验证',
+          message: `商品 ${externalProductId} 触发 FastMoss 验证，请在已打开的标签页完成验证`,
+        });
+        if (!focused) {
+          focused = true;
+          void focusDetailVerificationTab(tabId);
+        }
+      } else if (reason === 'CONTENT_SCRIPT_MISSING' || reason === 'REFRESHING_FASTMOSS') {
+        patchPipeline({ label: '恢复详情页', message: `正在重新连接商品 ${externalProductId}` });
+      } else if (!reason && focused) {
+        patchPipeline({ label: '验证已通过', message: `继续采集商品 ${externalProductId}` });
+      }
+    }, () => pipelineCancelled);
+    if (pipelineCancelled) throw new Error('CANCELLED');
+    if (!ready) {
+      throw new Error(`商品 ${externalProductId} 的 FastMoss 验证等待超时，请完成验证后重新运行`);
+    }
+  }
+
+  /**
+   * 在同一个专用标签页串行采集商品详情；验证时暂停并从当前商品恢复。
+   * @param tabId 本轮流水线复用的详情标签页
    * @param externalProductId FastMoss 商品 ID
    * @param region 商品所属站点（以榜单数据为准）
    */
-  async function captureDetailInBackgroundTab(
+  async function captureDetailInReusableTab(
+    tabId: number,
     externalProductId: string,
     region: string,
   ): Promise<boolean> {
-    const tab = await browser.tabs.create({
+    await browser.tabs.update(tabId, {
       url: `https://www.fastmoss.com/zh/e-commerce/detail/${externalProductId}`,
       active: false,
     });
-    const tabId = tab.id;
-    if (!tabId) return false;
-    try {
-      await waitTabLoaded(tabId, 30_000);
-      await new Promise((r) => setTimeout(r, 2_000));
-      // content script 可能尚未就绪：首次滚动触发懒加载，未拿到信号时重试读取
-      for (let attempt = 0; attempt < 3; attempt++) {
-        if (pipelineCancelled) return false;
-        const res = await captureFastMossDetailSignal(
-          tabId,
-          externalProductId,
-          attempt === 0,
-          region,
-        );
-        if (res.usable) return true;
-        await new Promise((r) => setTimeout(r, 1_500));
-      }
-      return false;
-    } catch {
-      return false;
-    } finally {
-      await browser.tabs.remove(tabId).catch(() => undefined);
+    await waitTabLoaded(tabId, 30_000);
+    await new Promise((r) => setTimeout(r, 2_000));
+    await awaitDetailVerification(tabId, externalProductId);
+
+    // content script 可能尚未就绪；缺核心指标时检查是否刚触发验证，验证后重试当前商品。
+    for (let attempt = 0; attempt < 3; attempt++) {
+      if (pipelineCancelled) return false;
+      const res = await captureFastMossDetailSignal(tabId, externalProductId, true, region);
+      if (res.usable) return true;
+      await awaitDetailVerification(tabId, externalProductId);
+      await new Promise((r) => setTimeout(r, 1_500));
     }
+    return false;
   }
 
   /**
@@ -1529,6 +1668,7 @@ export default defineBackground(() => {
     };
 
     void (async () => {
+      let detailTabId: number | undefined;
       try {
         if (payload.include_ranking !== false) {
           const variants = ['top-sold', 'hot-sell', 'news-burst', 'video-rank'];
@@ -1545,18 +1685,27 @@ export default defineBackground(() => {
               label: `榜单采集（${i + 1}/${variants.length}）`,
               message: variants[i]!,
             });
-            await runRankingCollect(
-              withYesterdayForDailyPreset({
+            const variant = variants[i]!;
+            const baseQuery: RankingQuery = {
                 source: 'FASTMOSS',
-                region: '',
-                rankingVariant: variants[i]!,
+                region: 'MX',
+                categoryId: '10',
+                sellerType: 'cross-border',
+                rankingVariant: variant,
                 rankingType: 'daily',
                 period: { type: 'daily' },
                 startRank: 1,
                 limit: rankingLimit,
                 perPage: 10,
-              }),
-            );
+              };
+            // 新品榜按用户指定的滚动近 7 天上新窗口；其余三榜仍取昨日完整日榜。
+            const query = variant === 'news-burst'
+              ? {
+                  ...baseQuery,
+                  period: { type: 'daily' as const, startDate: dateDaysAgo(7), endDate: dateDaysAgo(0) },
+                }
+              : withYesterdayForDailyPreset(baseQuery);
+            await runRankingCollect(query);
             if (rankingProgress.reason === 'WAITING_VERIFICATION') {
               throw new Error('FastMoss 需要人工完成滑块验证，请打开 FastMoss 页面验证后重试');
             }
@@ -1578,6 +1727,11 @@ export default defineBackground(() => {
           total: tasks.length,
           message: tasks.length ? '' : '没有需要深度验证的商品',
         });
+        if (tasks.length) {
+          const detailTab = await browser.tabs.create({ active: false });
+          detailTabId = detailTab.id;
+          if (!detailTabId) throw new Error('无法创建 FastMoss 详情采集标签页');
+        }
         for (let i = 0; i < tasks.length; i++) {
           if (pipelineCancelled) throw new Error('CANCELLED');
           const task = tasks[i]!;
@@ -1585,7 +1739,11 @@ export default defineBackground(() => {
             label: `深度验证（${i + 1}/${tasks.length}）`,
             message: task.title || task.external_product_id,
           });
-          const ok = await captureDetailInBackgroundTab(task.external_product_id, task.region);
+          const ok = await captureDetailInReusableTab(
+            detailTabId!,
+            task.external_product_id,
+            task.region,
+          );
           patchPipeline({ done: i + 1, failed: pipelineState.failed + (ok ? 0 : 1) });
           await new Promise((r) => setTimeout(r, 800));
         }
@@ -1611,6 +1769,10 @@ export default defineBackground(() => {
           errors: cancelled ? pipelineState.errors : [...pipelineState.errors, text],
           finished_at: new Date().toISOString(),
         });
+      } finally {
+        if (detailTabId != null) {
+          await browser.tabs.remove(detailTabId).catch(() => undefined);
+        }
       }
     })();
 
@@ -1659,6 +1821,7 @@ export default defineBackground(() => {
   async function awaitFastMossClear(
     tabId: number,
     onReason: (reason: string) => void,
+    shouldStop: () => boolean = () => false,
   ): Promise<boolean> {
     const startedAt = Date.now();
     let clearSince: number | null = null;
@@ -1672,6 +1835,7 @@ export default defineBackground(() => {
       onReason(reason);
     };
     while (Date.now() - startedAt < FASTMOSS_VERIFICATION_WAIT_MS) {
+      if (shouldStop()) return false;
       let state: 'CLEAR' | 'CHALLENGE' | 'ACCESS_RESTRICTED';
       try {
         state = (await sendMsg('fastmoss.checkChallenge', undefined, tabId)).state;
@@ -2331,6 +2495,63 @@ export default defineBackground(() => {
       'product.rankHistory': wrapHandler<'product.rankHistory'>(async (payload) =>
         getApi().productRankHistory(payload.product_id),
       ),
+      'fastmoss.imageSearch': wrapHandler<'fastmoss.imageSearch'>(async (payload) => {
+        const url = payload.source_url?.trim();
+        if (!url) throw new Error('缺少图片地址');
+        const resp = await fetch(url, { credentials: 'omit', cache: 'no-store' });
+        if (!resp.ok) throw new Error(`图片下载失败(${resp.status})`);
+        const bytes = new Uint8Array(await resp.arrayBuffer());
+        const mime = validateImageSearchBytes(bytes);
+        const req = {
+          content_base64: bytesToBase64(bytes),
+          mime,
+          filename: imageSearchFileName(mime),
+        };
+        // 复用已打开的搜索页标签；没有则新开前台标签（后台标签可能被冻结导致脚本不注入）
+        const tabs = await browser.tabs.query({ url: ['https://www.fastmoss.com/*'] });
+        const searchTab = tabs.find((t) => t.id != null && /\/e-commerce\/search/.test(t.url ?? ''));
+        let tabId: number;
+        if (searchTab?.id != null) {
+          tabId = searchTab.id;
+          const detail = await browser.tabs.get(tabId).catch(() => null);
+          if (detail?.discarded) await browser.tabs.reload(tabId);
+          // 图搜结果态会收起上传面板（「图搜同款」入口消失）；缺少跨境店筛选时
+          // 也回到预置筛选的入口页，保证角标搜图结果限定跨境店铺
+          const tabUrl = searchTab.url ?? '';
+          if (/img_search_img_url=|txt_search_img_words=/.test(tabUrl) || !hasCrossBorderFilter(tabUrl)) {
+            await browser.tabs.update(tabId, { url: IMAGE_SEARCH_ENTRY_URL });
+          }
+          await browser.tabs.update(tabId, { active: true });
+          await waitTabLoaded(tabId);
+        } else {
+          const created = await browser.tabs.create({ url: IMAGE_SEARCH_ENTRY_URL, active: true });
+          if (created.id == null) throw new Error('打开 FastMoss 搜索页失败');
+          tabId = created.id;
+          await waitTabLoaded(tabId, 30_000);
+        }
+        try {
+          await sendMsg('fastmoss.runImageSearch', req, tabId);
+        } catch (e) {
+          if (!isMissingReceiver(e)) throw e;
+          // content script 未就绪（扩展重载/标签休眠）：刷新后重试
+          await browser.tabs.reload(tabId);
+          await waitTabLoaded(tabId);
+          let lastError: unknown = e;
+          for (let i = 0; i < 6; i++) {
+            try {
+              await sendMsg('fastmoss.runImageSearch', req, tabId);
+              lastError = null;
+              break;
+            } catch (err) {
+              lastError = err;
+              if (!isMissingReceiver(err)) throw err;
+              await new Promise((r) => setTimeout(r, 600));
+            }
+          }
+          if (lastError) throw lastError;
+        }
+        return { tab_id: tabId };
+      }),
       'batch.list': wrapHandler<'batch.list'>(async (payload) => getApi().listBatches(payload ?? {})),
       'batch.get': wrapHandler<'batch.get'>(async (payload) => getApi().getBatchDetail(payload.batch_id)),
       'batch.create': wrapHandler<'batch.create'>(async (payload) => {
@@ -2536,7 +2757,7 @@ export default defineBackground(() => {
       'tiktok.verifyCollect': notHere(),
       'selection.captureDetail': wrapHandler<'selection.captureDetail'>(async (payload) => {
         const p = (payload ?? {}) as { product_id?: string; tab_id?: number };
-        return captureFastMossDetailSignal(p.tab_id, p.product_id);
+        return captureFastMossDetailSignal(p.tab_id, p.product_id, true);
       }),
       'selection.queueGenerate': wrapHandler<'selection.queueGenerate'>(async (payload) =>
         getApi().generateSelectionQueue((payload ?? {}) as { queue_date?: string; p0_limit?: number }),
@@ -2603,8 +2824,30 @@ export default defineBackground(() => {
       }
       return;
     }
-    // 管理台包含筛选器、快照/批次表格与日志；使用桌面工作区宽度，避免 520px 窗口挤压表格。
-    await browser.windows.create({ url, type: 'popup', width: 1080, height: 860 });
+    // 管理台初始高度占满当前显示器的可用工作区（自动避开系统菜单栏、Dock/任务栏）。
+    // 宽度仍保持桌面工作区尺寸并居中，避免表格被过度拉宽。
+    const [lastWindow, displays] = await Promise.all([
+      browser.windows.getLastFocused().catch(() => null),
+      browser.system.display.getInfo().catch(() => []),
+    ]);
+    const windowCenterX = (lastWindow?.left ?? 0) + (lastWindow?.width ?? 0) / 2;
+    const windowCenterY = (lastWindow?.top ?? 0) + (lastWindow?.height ?? 0) / 2;
+    const display = displays.find(({ workArea }) =>
+      windowCenterX >= workArea.left
+      && windowCenterX < workArea.left + workArea.width
+      && windowCenterY >= workArea.top
+      && windowCenterY < workArea.top + workArea.height,
+    ) ?? displays.find(({ isPrimary }) => isPrimary) ?? displays[0];
+    const workArea = display?.workArea;
+    const width = Math.min(1080, workArea?.width ?? 1080);
+    await browser.windows.create({
+      url,
+      type: 'popup',
+      width,
+      height: workArea?.height ?? 860,
+      left: workArea ? workArea.left + Math.max(0, Math.round((workArea.width - width) / 2)) : undefined,
+      top: workArea?.top,
+    });
   }
 
   // ---------------- 状态广播与通知 ----------------

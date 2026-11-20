@@ -11,6 +11,7 @@ import { defineContentScript } from 'wxt/utils/define-content-script';
 import { wrapHandler } from '@/shared/messaging';
 import { dlog } from '@/modules/debug/log';
 import { detectChallenge } from '@/modules/challenge/detector';
+import { isImageSearchResultsReady, isImageSearchResultsUrl } from '@/modules/fastmoss/image-search';
 import {
   FAST_MOSS_BRIDGE,
   type FastMossBridgeRequest,
@@ -86,6 +87,15 @@ export default defineContentScript({
           return wrapHandler<'fastmoss.checkLogin'>(async () => checkLogin())(undefined, null);
         case 'fastmoss.checkChallenge':
           return wrapHandler<'fastmoss.checkChallenge'>(async () => checkChallenge())(undefined, null);
+        case 'fastmoss.runImageSearch':
+          return wrapHandler<'fastmoss.runImageSearch'>(async (payload) => {
+            try {
+              return await runImageSearch(payload);
+            } catch (e) {
+              showErrorToast(e instanceof Error ? e.message : String(e));
+              throw e;
+            }
+          })(msg.payload as { content_base64: string; mime: string; filename: string }, null);
         default:
           return { ok: false, error: { code: 'UNKNOWN_MESSAGE', message: String(msg.type) } };
       }
@@ -251,6 +261,122 @@ export default defineContentScript({
           ? `FastMoss 页面命中验证规则：${verdict.matchedRules.join(', ')}`
           : '未发现滑块/人机验证层',
       };
+    }
+
+    /**
+     * 轮询等待条件成立
+     * @param check 条件函数
+     * @param timeoutMs 超时
+     * @param what 超时错误文案主语
+     */
+    async function waitFor(check: () => boolean, timeoutMs: number, what: string): Promise<void> {
+      const start = Date.now();
+      while (Date.now() - start < timeoutMs) {
+        if (check()) return;
+        await new Promise((r) => setTimeout(r, 250));
+      }
+      throw new Error(`${what}超时，请刷新页面后重试`);
+    }
+
+    /** 查找文本完全匹配且可见的最小元素（图搜入口/搜索按钮文案定位） */
+    function findVisibleByText(text: string, selector: string): HTMLElement | null {
+      const matches = Array.from(document.querySelectorAll<HTMLElement>(selector))
+        .filter((el) => (el.textContent ?? '').trim() === text)
+        .filter((el) => {
+          const r = el.getBoundingClientRect();
+          return r.width > 0 && r.height > 0;
+        });
+      // 取 DOM 中最深的匹配，避免点到包含同文案的外层容器
+      return matches.find((el) => !matches.some((other) => other !== el && el.contains(other))) ?? null;
+    }
+
+    /** 图搜失败时在页面底部提示（用户此时正盯着本标签页） */
+    function showErrorToast(text: string): void {
+      const el = document.createElement('div');
+      el.textContent = `FastMoss 搜图失败：${text}`;
+      el.style.cssText = [
+        'position:fixed', 'left:50%', 'bottom:32px', 'transform:translateX(-50%)',
+        'max-width:70vw', 'padding:8px 14px', 'border-radius:8px',
+        'background:rgba(17,24,39,.92)', 'color:#fff',
+        'font:12px/1.5 -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif',
+        'box-shadow:0 4px 16px rgba(0,0,0,.3)', 'z-index:2147483647',
+      ].join(';');
+      document.documentElement.appendChild(el);
+      setTimeout(() => el.remove(), 6000);
+    }
+
+    /**
+     * 自动完成图搜：开面板 → 注入图片文件（站点自行 COS 直传）→ 点搜索 → 等结果。
+     * 实测 URL 参数 img_search_img_url 会被页面在面板未激活时清除，无法新标签直达，
+     * 因此必须走页面自身上传控件；全程复用浏览器登录态，不接触任何凭证。
+     * @param payload 图片字节（base64）与格式信息
+     */
+    async function runImageSearch(payload: {
+      content_base64: string;
+      mime: string;
+      filename: string;
+    }): Promise<{ done: true }> {
+      if (!/\/e-commerce\/search/.test(location.pathname)) {
+        throw new Error('当前不在 FastMoss 商品搜索页');
+      }
+      const challenge = checkChallenge();
+      if (challenge.state !== 'CLEAR') {
+        throw new Error('页面存在人机验证，请先完成验证后重试');
+      }
+      if (!checkLogin().logged_in) {
+        throw new Error('FastMoss 未登录，请先登录后重试');
+      }
+
+      // 1. 打开图搜面板（已打开则跳过），等待隐藏上传控件出现
+      let input = document.querySelector<HTMLInputElement>('input[type=file]');
+      if (!input) {
+        const entry = findVisibleByText('图搜同款', 'span,div,button,a');
+        if (!entry) throw new Error('未找到「图搜同款」入口，请确认页面已加载完成');
+        entry.click();
+        await waitFor(() => !!document.querySelector('input[type=file]'), 10_000, '等待图搜面板');
+        input = document.querySelector<HTMLInputElement>('input[type=file]');
+      }
+      if (!input) throw new Error('图搜上传控件未出现');
+
+      // 2. 注入图片文件，触发站点自身上传（记录已有预览，避免把旧图误判为上传成功）
+      const prevPreviewSrcs = new Set(
+        Array.from(document.querySelectorAll<HTMLImageElement>('img[src*="/img_search/"], img[src^="blob:"]'))
+          .map((img) => img.src),
+      );
+      const binary = atob(payload.content_base64);
+      const bytes = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+      const file = new File([bytes], payload.filename, { type: payload.mime });
+      const dt = new DataTransfer();
+      dt.items.add(file);
+      input.files = dt.files;
+      input.dispatchEvent(new Event('change', { bubbles: true }));
+
+      // 3. 等待上传完成：出现新的预览图（COS img_search 或 blob 预览）
+      await waitFor(() => {
+        return Array.from(document.querySelectorAll<HTMLImageElement>('img[src*="/img_search/"], img[src^="blob:"]'))
+          .some((img) => !prevPreviewSrcs.has(img.src));
+      }, 30_000, '图片上传');
+
+      // 4. 点击面板内「搜索」按钮
+      const searchBtn = findVisibleByText('搜索', 'button');
+      if (!searchBtn) throw new Error('未找到图搜「搜索」按钮');
+      searchBtn.click();
+
+      // 5. 等待图搜结果渲染（正文出现「图搜结果」）；URL 参数会先于结果写入，
+      // 超时时若参数已在则视为搜索已触发（可能结果为空或渲染慢），不报错
+      try {
+        await waitFor(
+          () => isImageSearchResultsReady(document.body?.innerText ?? ''),
+          30_000,
+          '等待图搜结果',
+        );
+      } catch (e) {
+        if (!isImageSearchResultsUrl(location.href)) throw e;
+      }
+
+      void dlog('fastmoss', '角标图搜完成', { url: location.href.slice(0, 160) });
+      return { done: true };
     }
   },
 });

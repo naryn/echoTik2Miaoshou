@@ -1,9 +1,10 @@
 /**
- * 网页图片收集入口：在任意网页的图片右上角叠加「上传到服务端」按钮
+ * 网页图片收集入口：在任意网页的图片右上角叠加「上传到服务端」与「FastMoss 搜图」按钮
  * - 仅对管理员（identity_role=ADMIN 且已授权）注入，普通用户看不到按钮
  * - 单层固定覆盖层（pointer-events: none），按钮按图片视口坐标定位
  * - IntersectionObserver 只跟踪可见图片；scroll / resize / MutationObserver 触发下一帧重排
- * - 点击后把图片地址交给 background 下载字节并写入服务端 collected_images
+ * - 上传：把图片地址交给 background 下载字节并写入服务端 collected_images
+ * - 搜图：background 下载图片并在新标签页自动完成 FastMoss 图搜（复用其登录态）
  * - 小于 48px 的图片不注入，避免图标、间距图干扰阅读
  */
 import { defineContentScript } from 'wxt/utils/define-content-script';
@@ -16,6 +17,10 @@ const HOST_ID = 'tk-image-collector-host';
 const MIN_IMAGE_SIZE = 48;
 /** 按钮尺寸（px） */
 const BUTTON_SIZE = 20;
+/** 双按钮间距（px） */
+const BUTTON_GAP = 2;
+/** 角标整体宽度（上传 + 搜图两个按钮） */
+const BADGE_WIDTH = BUTTON_SIZE * 2 + BUTTON_GAP;
 /** 单页最多跟踪的图片数量，避免超大页面卡顿 */
 const MAX_IMAGES = 800;
 
@@ -31,8 +36,8 @@ export default defineContentScript({
     // 同一页面只注入一次
     if (document.getElementById(HOST_ID)) return;
 
-    /** 图片元素 -> 上传按钮 */
-    const entries = new Map<HTMLImageElement, HTMLButtonElement>();
+    /** 图片元素 -> 角标容器（上传 + 搜图按钮） */
+    const entries = new Map<HTMLImageElement, HTMLDivElement>();
     let rafId = 0;
     let scanQueued = false;
     let toastTimer: number | null = null;
@@ -121,53 +126,114 @@ export default defineContentScript({
     }
 
     /**
-     * 生成图片右上角的上传按钮
+     * FastMoss 搜图：background 下载图片字节，在搜索页标签自动完成图搜
+     * @param img 图片元素
+     * @param btn 触发搜图的按钮
+     * @param after 结束后的回调（用于恢复按钮悬停可见状态）
+     */
+    async function searchImage(
+      img: HTMLImageElement,
+      btn: HTMLButtonElement,
+      after?: () => void,
+    ): Promise<void> {
+      const url = img.currentSrc || img.src;
+      if (!url || !/^(https?:|data:)/i.test(url)) {
+        toast('该图片地址不支持搜图');
+        return;
+      }
+      if (btn.disabled) return;
+      btn.disabled = true;
+      const originalColor = btn.style.background;
+      btn.style.background = '#6b7280';
+      toast('正在打开 FastMoss 搜图…');
+      try {
+        await sendMsg('fastmoss.imageSearch', { source_url: url });
+        toast('已在新标签页完成 FastMoss 图搜');
+      } catch (e) {
+        toast(`搜图失败：${e instanceof Error ? e.message : String(e)}`);
+      } finally {
+        btn.disabled = false;
+        btn.style.background = originalColor || '#059669';
+        after?.();
+      }
+    }
+
+    /**
+     * 生成图片右上角的角标容器：上传按钮 + FastMoss 搜图按钮
      * @param img 目标图片
      */
-    function createButton(img: HTMLImageElement): HTMLButtonElement {
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.title = '上传图片到服务端';
-      btn.setAttribute('aria-label', '上传图片到服务端');
-      btn.style.cssText = [
+    function createBadge(img: HTMLImageElement): HTMLDivElement {
+      const badge = document.createElement('div');
+      badge.style.cssText = [
         'position:absolute',
         'left:0',
         'top:0',
-        'width:20px',
-        'height:20px',
-        'padding:0',
         'display:flex',
-        'align-items:center',
-        'justify-content:center',
-        'border:1px solid #fff',
-        'border-radius:999px',
-        'background:#2563eb',
-        'color:#fff',
-        'box-shadow:0 1px 4px rgba(0,0,0,.4)',
-        'cursor:pointer',
+        'gap:2px',
         'pointer-events:none',
         'opacity:0',
         'transition:opacity .12s ease',
       ].join(';');
-      btn.innerHTML =
+
+      /**
+       * 创建单个圆形角标按钮
+       * @param title 悬停提示与无障碍标签
+       * @param background 背景色
+       * @param svg 图标路径
+       */
+      function makeButton(title: string, background: string, svg: string): HTMLButtonElement {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.title = title;
+        btn.setAttribute('aria-label', title);
+        btn.style.cssText = [
+          'width:20px',
+          'height:20px',
+          'padding:0',
+          'display:flex',
+          'align-items:center',
+          'justify-content:center',
+          'border:1px solid #fff',
+          'border-radius:999px',
+          `background:${background}`,
+          'color:#fff',
+          'box-shadow:0 1px 4px rgba(0,0,0,.4)',
+          'cursor:pointer',
+        ].join(';');
+        btn.innerHTML = svg;
+        return btn;
+      }
+
+      const uploadBtn = makeButton(
+        '上传图片到服务端',
+        '#2563eb',
         '<svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true">' +
         '<path d="M8 10V3m0 0L5.5 5.5M8 3l2.5 2.5M3 10.5V12a1.5 1.5 0 0 0 1.5 1.5h7a1.5 1.5 0 0 0 1.5-1.5v-1.5" ' +
-        'fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+        'fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+      );
+      const searchBtn = makeButton(
+        'FastMoss 搜图',
+        '#059669',
+        '<svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true">' +
+        '<circle cx="7" cy="7" r="4.2" fill="none" stroke="currentColor" stroke-width="1.6"/>' +
+        '<path d="M10.2 10.2 13.5 13.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>',
+      );
+      badge.append(uploadBtn, searchBtn);
 
-      /** 指针/焦点是否停留在图片或按钮上 */
+      /** 指针/焦点是否停留在图片或角标上 */
       let inside = false;
       let hideTimer: number | null = null;
 
       /**
-       * 切换按钮可见性；隐藏时同时关闭指针事件，避免透明按钮挡住图片点击
+       * 切换角标可见性；隐藏时同时关闭指针事件，避免透明按钮挡住图片点击
        * @param visible 是否显示
        */
       function setVisible(visible: boolean): void {
-        btn.style.opacity = visible ? '1' : '0';
-        btn.style.pointerEvents = visible ? 'auto' : 'none';
+        badge.style.opacity = visible ? '1' : '0';
+        badge.style.pointerEvents = visible ? 'auto' : 'none';
       }
 
-      /** 鼠标移入图片或按钮：立即显示上传按钮 */
+      /** 鼠标移入图片或角标：立即显示 */
       function show(): void {
         inside = true;
         if (hideTimer !== null) {
@@ -177,39 +243,48 @@ export default defineContentScript({
         setVisible(true);
       }
 
-      /** 鼠标移出图片或按钮：延迟隐藏，留出移动到按钮的时间 */
+      /** 鼠标移出图片或角标：延迟隐藏，留出移动到按钮的时间 */
       function hide(): void {
         inside = false;
         if (hideTimer !== null) window.clearTimeout(hideTimer);
         hideTimer = window.setTimeout(() => {
           hideTimer = null;
-          if (!inside && !btn.disabled) setVisible(false);
+          if (!inside && !badge.querySelector('button:disabled')) setVisible(false);
         }, 150);
       }
 
       img.addEventListener('mouseenter', show);
       img.addEventListener('mouseleave', hide);
-      btn.addEventListener('mouseenter', show);
-      btn.addEventListener('mouseleave', hide);
-      btn.addEventListener('focus', show);
-      btn.addEventListener('blur', hide);
-      btn.addEventListener('click', (event) => {
+      badge.addEventListener('mouseenter', show);
+      badge.addEventListener('mouseleave', hide);
+      uploadBtn.addEventListener('focus', show);
+      uploadBtn.addEventListener('blur', hide);
+      searchBtn.addEventListener('focus', show);
+      searchBtn.addEventListener('blur', hide);
+      uploadBtn.addEventListener('click', (event) => {
         event.preventDefault();
         event.stopPropagation();
-        void upload(img, btn, () => {
-          if (!inside && !btn.disabled) setVisible(false);
+        void upload(img, uploadBtn, () => {
+          if (!inside && !uploadBtn.disabled) setVisible(false);
         });
       });
-      return btn;
+      searchBtn.addEventListener('click', (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        void searchImage(img, searchBtn, () => {
+          if (!inside && !searchBtn.disabled) setVisible(false);
+        });
+      });
+      return badge;
     }
 
     /**
-     * 按视口坐标重排按钮；不可见或过小的图片隐藏按钮
+     * 按视口坐标重排角标；不可见或过小的图片隐藏角标
      */
     function sync(): void {
       const vw = window.innerWidth;
       const vh = window.innerHeight;
-      entries.forEach((btn, img) => {
+      entries.forEach((badge, img) => {
         const rect = img.getBoundingClientRect();
         const visible =
           img.isConnected &&
@@ -220,16 +295,16 @@ export default defineContentScript({
           rect.right > 0 &&
           rect.left < vw;
         if (!visible) {
-          btn.style.display = 'none';
-          btn.style.opacity = '0';
-          btn.style.pointerEvents = 'none';
+          badge.style.display = 'none';
+          badge.style.opacity = '0';
+          badge.style.pointerEvents = 'none';
           return;
         }
-        btn.style.display = 'flex';
+        badge.style.display = 'flex';
         // 贴图片右上角内侧，避免被页面滚动容器裁切
-        const x = Math.min(rect.right - BUTTON_SIZE - 4, vw - BUTTON_SIZE - 4);
+        const x = Math.min(rect.right - BADGE_WIDTH - 4, vw - BADGE_WIDTH - 4);
         const y = Math.max(rect.top + 4, 4);
-        btn.style.transform = `translate(${Math.round(x)}px, ${Math.round(y)}px)`;
+        badge.style.transform = `translate(${Math.round(x)}px, ${Math.round(y)}px)`;
       });
     }
 
@@ -244,14 +319,14 @@ export default defineContentScript({
     }
 
     /**
-     * 注册图片：创建按钮并开始观察可见性
+     * 注册图片：创建角标并开始观察可见性
      * @param img 图片元素
      */
     function register(img: HTMLImageElement): void {
       if (entries.has(img) || entries.size >= MAX_IMAGES) return;
-      const btn = createButton(img);
-      layerEl.appendChild(btn);
-      entries.set(img, btn);
+      const badge = createBadge(img);
+      layerEl.appendChild(badge);
+      entries.set(img, badge);
       io.observe(img);
       schedule();
     }

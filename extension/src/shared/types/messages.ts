@@ -168,6 +168,16 @@ export interface MessageMap {
     req: void;
     res: { state: 'CLEAR' | 'CHALLENGE' | 'ACCESS_RESTRICTED'; evidence: string };
   };
+  /** 任意网页图片角标发起 FastMoss 搜图：background 下载图片并在新标签页自动完成图搜 */
+  'fastmoss.imageSearch': {
+    req: { source_url: string };
+    res: { tab_id: number };
+  };
+  /** background → FastMoss 搜索页 content script：注入图片并触发图搜（携带图片字节） */
+  'fastmoss.runImageSearch': {
+    req: { content_base64: string; mime: string; filename: string };
+    res: { done: true };
+  };
   // ---- 选品模块（模块一）----
   /** 采集当前 FastMoss 详情页的深度验证信号并上报（返回是否可用） */
   'selection.captureDetail': {

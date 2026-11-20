@@ -24,6 +24,25 @@ describe('parseDetailTarget', () => {
 });
 
 describe('normalizeDetailSignals', () => {
+  it('近7天响应覆盖页面初始的近28天响应', () => {
+    const signal = normalizeDetailSignals(
+      [
+        {
+          url: 'https://www.fastmoss.com/api/goods/v3/overview?d_type=28',
+          fullBody: { data: { overview: { sold_count: 999 }, chart_list: [{ sold_count: 999 }] } },
+        },
+        {
+          url: 'https://www.fastmoss.com/api/goods/v3/overview?d_type=7',
+          fullBody: { data: { overview: { sold_count: 137 }, chart_list: [{ sold_count: 137 }] } },
+        },
+      ],
+      '900000',
+      'MX',
+    );
+    expect(signal.seven_day_sales).toBe(137);
+    expect(signal.sales_series).toEqual([137]);
+  });
+
   it('合并 baseInfo/overview/author 三个真实接口为深度验证信号', () => {
     const signal = normalizeDetailSignals(
       [
@@ -40,6 +59,12 @@ describe('normalizeDetailSignals', () => {
             code: 200,
             data: {
               overview: { sold_count: 86836, author_count: 1228 },
+              marketing_strategy: {
+                transaction_channels: [
+                  { name: '商品卡', percentage: '97.08%', sold_count: 84298 },
+                  { name: '达人带货', percentage: '2.92%', sold_count: 2538 },
+                ],
+              },
               chart_list: [
                 { dt: '2026-10-16', sold_count: 1579, inc_author_count: 50 },
                 { dt: '2026-10-17', sold_count: 3300, inc_author_count: 60 },
@@ -74,6 +99,8 @@ describe('normalizeDetailSignals', () => {
     expect(signal.external_product_id).toBe('900001');
     expect(signal.region).toBe('VN');
     expect(signal.author_count).toBe(1228);
+    expect(signal.seven_day_sales).toBe(86836);
+    expect(signal.product_card_share).toBe(97.08);
     // 近 7 天销量曲线（时间正序）
     expect(signal.sales_series).toEqual([1579, 3300, 4082, 5655, 9280, 10960, 17021]);
     // TOP1 占比 = 9726 / 86836 ≈ 11.20%

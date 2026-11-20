@@ -113,6 +113,8 @@ def upsert_signal(
         external_product_id=body.external_product_id,
         region=body.region,
         platform=body.platform,
+        seven_day_sales=body.seven_day_sales,
+        product_card_share=body.product_card_share,
         sold_count_inc_rate=body.sold_count_inc_rate,
         author_count=body.author_count,
         top1_author_share=body.top1_author_share,
@@ -200,11 +202,11 @@ def list_queue(
 
     items = selection_service.list_queue(db, target_client_id, queue_date, tier)
     product_ids = [c.product_id for c in items]
-    products = (
-        {p.id: p for p in db.query(Product).filter(Product.id.in_(product_ids)).all()}
-        if product_ids
-        else {}
-    )
+    # SQLite 常见构建的绑定参数上限为 999；生产队列可能超过 1000 条，必须分批加载。
+    products: dict[str, Product] = {}
+    for start in range(0, len(product_ids), 500):
+        chunk = product_ids[start : start + 500]
+        products.update({p.id: p for p in db.query(Product).filter(Product.id.in_(chunk)).all()})
     return ok(
         {
             "items": [

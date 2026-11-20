@@ -19,6 +19,10 @@ from app.models import CandidateProduct, Product, ProductSignal, RankEntry, Rank
 from app.models.orm import new_id, utcnow
 
 # ---------- 硬过滤阈值 ----------
+# FastMoss 详情页「数据总览（近7天）」的最低销量
+MIN_SEVEN_DAY_SALES = 30.0
+# 「营销策略 → 成交渠道占比」中商品卡的最低占比（%）
+MIN_PRODUCT_CARD_SHARE = 60.0
 # 近 7 天销量增速保留区间（百分比）
 GROWTH_RETAIN_MIN = 20.0
 GROWTH_RETAIN_MAX = 200.0
@@ -60,6 +64,8 @@ STRONG_SIGNAL_SOURCES = {"shop", "video-rank"}
 class CandidateSignal:
     """候选商品归一化信号（供选品判定/打分使用）。"""
 
+    seven_day_sales: float | None = None      # 数据总览选择近 7 天后的总销量
+    product_card_share: float | None = None   # 成交渠道占比中的商品卡占比 %
     sold_count_inc_rate: float | None = None  # 销量环比增速 %（如 4.57）
     top1_author_share: float | None = None    # TOP1 达人销量占比 %（0-100）
     top3_author_share: float | None = None    # TOP3 达人销量合计占比 %（0-100）
@@ -95,15 +101,35 @@ def listing_age_days(signal: CandidateSignal, now: datetime | None = None) -> in
 
 
 def hard_filter(signal: CandidateSignal, now: datetime | None = None) -> dict:
-    """硬过滤：对三项硬指标做可执行判定。
+    """硬过滤：详情页门槛 + 原有增长/达人/上架门槛。
 
     返回 {"status": PASS/WEAK/REJECT, "reasons": [...], "checks": {...}}。
-    - REJECT：增速过气(<0)/疑似刷单(>500)、TOP1 达人占比过高(>=60)、老品。
-    - WEAK：未命中剔除，但也未达到保留区间（增速 0-20 或 200-500、上架时间缺失）。
-    - PASS：三项均落在保留区间。
+    新增两项必要条件：近 7 天销量 >=30、商品卡成交占比 >=60%。
+    缺字段标为 WEAK（等待下次详情刷新），明确低于门槛则 REJECT。
     """
     checks: dict[str, str] = {}
     reasons: list[str] = []
+
+    # 指标 0：FastMoss 详情页数据总览 / 营销策略
+    seven_day_sales = signal.seven_day_sales
+    if seven_day_sales is None:
+        checks["seven_day_sales"] = HARD_WEAK
+        reasons.append("近7天销量缺失")
+    elif seven_day_sales < MIN_SEVEN_DAY_SALES:
+        checks["seven_day_sales"] = HARD_REJECT
+        reasons.append(f"近7天销量 {seven_day_sales:g} < {MIN_SEVEN_DAY_SALES:g}")
+    else:
+        checks["seven_day_sales"] = HARD_PASS
+
+    card_share = signal.product_card_share
+    if card_share is None:
+        checks["product_card_share"] = HARD_WEAK
+        reasons.append("商品卡成交占比缺失")
+    elif card_share < MIN_PRODUCT_CARD_SHARE:
+        checks["product_card_share"] = HARD_REJECT
+        reasons.append(f"商品卡成交占比 {card_share:.2f}% < {MIN_PRODUCT_CARD_SHARE:g}%")
+    else:
+        checks["product_card_share"] = HARD_PASS
 
     # 指标 1：近 7 天销量增速
     growth = signal.sold_count_inc_rate
@@ -151,7 +177,15 @@ def hard_filter(signal: CandidateSignal, now: datetime | None = None) -> dict:
     else:
         status = HARD_PASS
 
-    return {"status": status, "reasons": reasons, "checks": checks}
+    return {
+        "status": status,
+        "reasons": reasons,
+        "checks": checks,
+        "metrics": {
+            "seven_day_sales": seven_day_sales,
+            "product_card_share": card_share,
+        },
+    }
 
 
 def is_emerging(signal: CandidateSignal) -> bool:
@@ -345,6 +379,8 @@ def upsert_signal(
     external_product_id: str,
     region: str,
     platform: str = "tiktok",
+    seven_day_sales=None,
+    product_card_share=None,
     sold_count_inc_rate=None,
     author_count=None,
     top1_author_share=None,
@@ -356,6 +392,13 @@ def upsert_signal(
 ) -> ProductSignal:
     """写入一次商品深度验证信号观测（供队列生成使用）。"""
     product = resolve_product(db, platform, region, external_product_id)
+    excerpt = dict(raw_excerpt or {})
+    normalized_seven_day_sales = _to_float(seven_day_sales)
+    normalized_product_card_share = _to_float(product_card_share)
+    if normalized_seven_day_sales is not None:
+        excerpt["seven_day_sales"] = normalized_seven_day_sales
+    if normalized_product_card_share is not None:
+        excerpt["product_card_share"] = normalized_product_card_share
     signal = ProductSignal(
         client_id=client_id,
         product_id=product.id,
@@ -366,7 +409,7 @@ def upsert_signal(
         comment_growth=_to_float(comment_growth),
         author_adoption_growth=_to_float(author_adoption_growth),
         sales_series_json={"series": [float(x) for x in sales_series]} if sales_series else None,
-        raw_excerpt=raw_excerpt,
+        raw_excerpt=excerpt or None,
     )
     db.add(signal)
     db.commit()
@@ -412,6 +455,8 @@ def assemble_signal(db: Session, client_id: str, product: Product) -> CandidateS
     top3 = _to_float(sig.top3_author_share) if sig else None
     comment_growth = _to_float(sig.comment_growth) if sig else None
     adoption_growth = _to_float(sig.author_adoption_growth) if sig else None
+    seven_day_sales = _to_float(sig_raw.get("seven_day_sales"))
+    product_card_share = _to_float(sig_raw.get("product_card_share"))
 
     launch_time = (
         metrics.get("launch_time")
@@ -430,6 +475,8 @@ def assemble_signal(db: Session, client_id: str, product: Product) -> CandidateS
             source = "video-rank"
 
     return CandidateSignal(
+        seven_day_sales=seven_day_sales,
+        product_card_share=product_card_share,
         sold_count_inc_rate=inc_rate,
         top1_author_share=top1,
         top3_author_share=top3,
@@ -478,14 +525,21 @@ def deep_verify_tasks(
     """待深度验证的候选商品：近 stale_hours 内没有信号的商品，按最近上榜+最好排名排序。"""
     # SQLite 中 DateTime 以 naive UTC 存储，cutoff 同样使用 naive UTC 比较
     cutoff = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(hours=stale_hours)
-    fresh = set(
-        db.execute(
-            select(ProductSignal.product_id).where(
-                ProductSignal.client_id == client_id,
-                ProductSignal.observed_at >= cutoff,
-            )
-        ).scalars().all()
-    )
+    # 只有两项新增硬过滤指标都已采到，才算完成深度验证。
+    # 旧版本或页面尚未加载完整时可能写入一条“部分信号”；不能因此在 24 小时内
+    # 跳过该商品，否则生成的队列会一直缺少近 7 天销量和商品卡占比。
+    recent_signals = db.execute(
+        select(ProductSignal.product_id, ProductSignal.raw_excerpt).where(
+            ProductSignal.client_id == client_id,
+            ProductSignal.observed_at >= cutoff,
+        )
+    ).all()
+    fresh = {
+        product_id
+        for product_id, raw_excerpt in recent_signals
+        if _to_float((raw_excerpt or {}).get("seven_day_sales")) is not None
+        and _to_float((raw_excerpt or {}).get("product_card_share")) is not None
+    }
     rows = db.execute(
         select(
             RankEntry.product_id,
@@ -569,6 +623,14 @@ def list_queue(
     stmt = select(CandidateProduct).where(CandidateProduct.client_id == client_id)
     if queue_date:
         stmt = stmt.where(CandidateProduct.queue_date == queue_date)
+    else:
+        # 未指定日期时只返回该账号最新一天，避免历史队列无限累积后一次性返回。
+        latest_date = (
+            select(func.max(CandidateProduct.queue_date))
+            .where(CandidateProduct.client_id == client_id)
+            .scalar_subquery()
+        )
+        stmt = stmt.where(CandidateProduct.queue_date == latest_date)
     if tier:
         stmt = stmt.where(CandidateProduct.tier == tier)
     else:

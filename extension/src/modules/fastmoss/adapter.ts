@@ -147,6 +147,13 @@ function formatPeriodValue(query: RankingQuery): string | undefined {
 function formatPeriodRange(query: RankingQuery): { start: string; end: string } | undefined {
   const start = getPeriodStartDate(query);
   if (!start) return undefined;
+  const explicitEnd = query.period?.endDate
+    ?? (query.periodEnd && /^\d{8}$/.test(query.periodEnd)
+      ? `${query.periodEnd.slice(0, 4)}-${query.periodEnd.slice(4, 6)}-${query.periodEnd.slice(6, 8)}`
+      : undefined);
+  if (explicitEnd && /^\d{4}-\d{2}-\d{2}$/.test(explicitEnd)) {
+    return { start, end: explicitEnd };
+  }
   const startDate = new Date(`${start}T00:00:00Z`);
   if (Number.isNaN(startDate.getTime())) return undefined;
   const fmt = (d: Date): string => d.toISOString().slice(0, 10);
@@ -239,8 +246,12 @@ export function buildReplayUrl(
   // 新品榜按起止日期查询（start_date / end_date）
   const range = formatPeriodRange(query);
   if (range) {
-    if (url.searchParams.has('start_date')) url.searchParams.set('start_date', range.start);
-    if (url.searchParams.has('end_date')) url.searchParams.set('end_date', range.end);
+    if (url.pathname === KNOWN_ENDPOINTS['news-burst'] || url.searchParams.has('start_date')) {
+      url.searchParams.set('start_date', range.start);
+    }
+    if (url.pathname === KNOWN_ENDPOINTS['news-burst'] || url.searchParams.has('end_date')) {
+      url.searchParams.set('end_date', range.end);
+    }
   }
   if (url.pathname === KNOWN_ENDPOINTS['news-burst']) url.searchParams.set('rank_type', '11');
   if (url.pathname === KNOWN_ENDPOINTS['video-rank']) {
@@ -261,8 +272,13 @@ export function buildReplayUrl(
   if (url.searchParams.has('order') && ORDER_BY_VARIANT[variant]) {
     url.searchParams.set('order', ORDER_BY_VARIANT[variant]!);
   }
-  // FastMoss saleslist：seller_type=1 本土店，2 跨境店。
-  if (query.sellerType) url.searchParams.set('seller_type', query.sellerType === 'local' ? '1' : '2');
+  // FastMoss saleslist 用 seller_type；新品榜页面另用 is_cross_border=1 表示跨境商家。
+  if (query.sellerType) {
+    url.searchParams.set('seller_type', query.sellerType === 'local' ? '1' : '2');
+    if (url.pathname === KNOWN_ENDPOINTS['news-burst']) {
+      url.searchParams.set('is_cross_border', query.sellerType === 'cross-border' ? '1' : '0');
+    }
+  }
   const params: Record<string, string | number> = {};
   url.searchParams.forEach((value, key) => {
     params[key] = value;

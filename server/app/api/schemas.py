@@ -257,6 +257,8 @@ class SignalUpsertRequest(BaseModel):
     external_product_id: str = Field(min_length=1, max_length=64)
     region: str = Field(min_length=1, max_length=16)
     platform: str = Field(default="tiktok", max_length=16)
+    seven_day_sales: float | str | None = None
+    product_card_share: float | str | None = None
     sold_count_inc_rate: float | str | None = None
     author_count: int | None = None
     top1_author_share: float | str | None = None
@@ -530,6 +532,7 @@ def signal_out(s: ProductSignal) -> dict:
         "comment_growth": s.comment_growth,
         "author_adoption_growth": s.author_adoption_growth,
         "sales_series_json": s.sales_series_json,
+        "raw_excerpt": s.raw_excerpt,
     }
 
 

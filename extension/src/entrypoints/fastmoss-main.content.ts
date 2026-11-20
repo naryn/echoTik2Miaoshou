@@ -55,7 +55,7 @@ function isInteresting(url: string): boolean {
  */
 function isDetailUrl(url: string): boolean {
   if (/\.(png|jpg|jpeg|webp|gif|svg|css|woff2?|ttf|ico)(\?|$)/i.test(url)) return false;
-  return /detail|trend|curve|author|creator|affiliate|comment|review|aweme/i.test(url);
+  return /\/api\/goods\/v3\/(?:base|baseInfo|overview|author)|detail|trend|curve|author|creator|affiliate|comment|review|aweme/i.test(url);
 }
 
 /**
