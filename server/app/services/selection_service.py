@@ -583,12 +583,16 @@ def generate_daily_queue(
 
     result = build_daily_queue([sig for _, sig in pairs], p0_limit=p0_limit, p0_min=p0_min)
 
-    db.execute(
-        delete(CandidateProduct).where(
-            CandidateProduct.client_id == client_id,
-            CandidateProduct.queue_date == queue_date,
+    # 只清理本次要重写的来源，榜单表 v3 等其他来源保持不动
+    sources = {row["signal"].source for row in result["queue"]}
+    if sources:
+        db.execute(
+            delete(CandidateProduct).where(
+                CandidateProduct.client_id == client_id,
+                CandidateProduct.queue_date == queue_date,
+                CandidateProduct.source.in_(sources),
+            )
         )
-    )
     product_by_signal = {id(sig): product for product, sig in pairs}
     for row in result["queue"]:
         sig = row["signal"]
@@ -614,11 +618,12 @@ def list_queue(
     client_id: str,
     queue_date: str | None = None,
     tier: str | None = None,
+    table: str | None = None,
 ) -> list[CandidateProduct]:
     """查询当日/指定档位的队列（账号隔离）。
 
     默认不返回 REJECTED（未过线且非强信号来源的噪音），仅在显式指定
-    tier=REJECTED 时才查询被剔除项。
+    tier=REJECTED 时才查询被剔除项。table=rank/shop 用于区分榜单表与店铺表。
     """
     stmt = select(CandidateProduct).where(CandidateProduct.client_id == client_id)
     if queue_date:
@@ -631,6 +636,11 @@ def list_queue(
             .scalar_subquery()
         )
         stmt = stmt.where(CandidateProduct.queue_date == latest_date)
+    if table == "shop":
+        stmt = stmt.where(CandidateProduct.source == "shop")
+    elif table == "rank":
+        # 榜单表只吐 v3 类目驱动结果；旧版 rank 行保留供回放，不混入新表
+        stmt = stmt.where(CandidateProduct.source == "rank-v3")
     if tier:
         stmt = stmt.where(CandidateProduct.tier == tier)
     else:

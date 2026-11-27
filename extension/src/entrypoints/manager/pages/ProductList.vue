@@ -68,6 +68,38 @@ function sourceLabel(p?: string | null): string {
   return sources.value.find((s) => s.id === id)?.label ?? id;
 }
 
+/**
+ * 商品所属店铺类型：优先服务端 seller_type，老数据回退到 raw_excerpt。
+ * @param p 商品
+ */
+function productSellerType(p: ProductItem): number | undefined {
+  const raw = p.raw_excerpt?.seller_type;
+  const value = typeof p.seller_type === 'number' && p.seller_type > 0 ? p.seller_type : raw;
+  return typeof value === 'number' ? value : undefined;
+}
+
+/** 店铺类型文案 */
+function sellerTypeLabel(value?: number | null): string {
+  switch (value) {
+    case 1:
+      return '全托管店';
+    case 2:
+      return '本土店';
+    case 3:
+      return '跨境店';
+    default:
+      return '未知';
+  }
+}
+
+/** 店铺类型徽标样式 */
+function sellerTypeClass(value?: number | null): string {
+  if (value === 3) return 'badge ok';
+  if (value === 2) return 'badge warn';
+  if (value === 1) return 'badge info';
+  return 'badge';
+}
+
 /** 排序与分页 */
 const sort = ref('collected_at');
 const order = ref<'asc' | 'desc'>('desc');
@@ -252,12 +284,13 @@ async function exportCsv(): Promise<void> {
       if (rows.length >= r.total) break;
     }
     const csv = toCsv(
-      ['商品ID', 'TikTok商品ID', '站点', '店铺', '类目', '排名', '采集时间', '详情URL'],
+      ['商品ID', 'TikTok商品ID', '站点', '店铺', '店铺类型', '类目', '排名', '采集时间', '详情URL'],
       rows.map((p) => [
         p.id,
         p.external_product_id,
         p.region ?? '',
         p.shop_name ?? '',
+        sellerTypeLabel(productSellerType(p)),
         (p.raw_excerpt?.category as string) ?? '',
         String((p.raw_excerpt?.rank_position as number) ?? ''),
         p.last_seen_at ?? '',
@@ -396,7 +429,7 @@ onMounted(async () => {
         <table class="list">
           <thead>
             <tr>
-              <th>图</th><th>商品</th><th v-if="!isAdmin">来源</th><th>站点</th><th>店铺</th><th>类目</th><th>排名</th><th>{{ isAdmin ? '最近出现' : '采集时间' }}</th><th>操作</th>
+              <th>图</th><th>商品</th><th v-if="!isAdmin">来源</th><th>站点</th><th>店铺</th><th>店铺类型</th><th>类目</th><th>排名</th><th>{{ isAdmin ? '最近出现' : '采集时间' }}</th><th>操作</th>
             </tr>
           </thead>
           <tbody>
@@ -438,6 +471,11 @@ onMounted(async () => {
               <td v-if="!isAdmin" class="small"><span class="badge info">{{ sourceLabel(p.source_platform) }}</span></td>
               <td>{{ p.region ?? '—' }}</td>
               <td class="small">{{ p.shop_name ?? '—' }}</td>
+              <td class="small">
+                <span :class="sellerTypeClass(productSellerType(p))">
+                  {{ sellerTypeLabel(productSellerType(p)) }}
+                </span>
+              </td>
               <td class="small">{{ (p.raw_excerpt?.category as string) ?? '—' }}</td>
               <td class="small">{{ (p.raw_excerpt?.rank_position as number) ?? '—' }}</td>
               <td class="small">{{ formatTime(p.last_seen_at) }}</td>

@@ -2,6 +2,7 @@
 /**
  * 批次任务页 BatchTasks（规范 §3.5）：批次列表 + 批次详情两层。
  * - 列表：批次号/来源快照/创建时间/总数/进度/成功/跳过/失败/不确定/客户端/状态/起止时间，日期+状态筛选
+ * - 勾选多个批次依次执行：后台队列逐个启动，一个完成后自动开始下一个（关闭管理台仍继续）
  * - 详情：状态卡、开始/暂停/继续/停止/失败重试（按 §8.2 状态机启用禁用）、进度条、任务子表、
  *   结果过滤、单任务侧滑抽屉、采集尝试时间线
  * - 运行前检查（登录态/TikTok Tab/妙手/远程），不通过时显示具体错误与"重新检测"
@@ -9,7 +10,7 @@
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import { useRouter } from 'vue-router';
 import { sendMsg } from '@/shared/messaging';
-import type { AttemptItem, BatchItem, CategoryNode, ClientMe, Paginated, TaskItem } from '@/shared/types';
+import type { AttemptItem, BatchItem, BatchQueueItem, BatchRunQueue, CategoryNode, ClientMe, Paginated, TaskItem } from '@/shared/types';
 import { BATCH_STATUSES } from '@/shared/types';
 import { REGION_OPTIONS } from '@/shared/constants/regions';
 import type { MessageMap } from '@/shared/types/messages';
@@ -106,6 +107,158 @@ const visibleBatches = computed(() => {
   if (!listFilter.value.region) return items;
   return items.filter((b) => (b.config_json?.region as string) === listFilter.value.region);
 });
+
+// ---------------- 批次串行队列（勾选多个批次依次执行） ----------------
+
+/** 可加入队列的批次状态（与列表“开始”按钮口径一致） */
+const QUEUE_STARTABLE_STATUSES = new Set(['DRAFT', 'READY', 'PAUSED', 'CANCELLED']);
+/** 队列项状态文案 */
+const QUEUE_STATE_LABELS: Record<string, string> = {
+  WAITING: '等待中',
+  RUNNING: '执行中',
+  DONE: '已完成',
+  SKIPPED: '已跳过',
+  FAILED: '失败',
+  CANCELLED: '已取消',
+};
+
+/** 勾选的批次 ID（按列表顺序执行） */
+const queueSelectedIds = ref<string[]>([]);
+/** 后台持久化的批次队列（页面关闭后仍会继续执行） */
+const queue = ref<BatchRunQueue | null>(null);
+const queueBusy = ref(false);
+const queueFeedback = ref<string | null>(null);
+
+/** 是否可加入队列：本人且有可开始的状态 */
+function canQueueBatch(b: BatchItem): boolean {
+  return isMyBatch(b) && QUEUE_STARTABLE_STATUSES.has(b.status);
+}
+
+/** 当前页可勾选的批次 */
+const queueableBatches = computed(() => visibleBatches.value.filter(canQueueBatch));
+/** 当前页可勾选批次是否全部选中 */
+const allQueueSelected = computed(() => queueableBatches.value.length > 0
+  && queueableBatches.value.every((b) => queueSelectedIds.value.includes(b.batch_id)));
+/** 队列是否仍在自动推进 */
+const queueRunning = computed(() => !!queue.value?.active);
+/** 队列中是否有正在执行的批次（取消队列后当前批次仍会继续） */
+const queueHasRunning = computed(() => !!queue.value?.items.some((i) => i.state === 'RUNNING'));
+
+/** 全选/取消全选当前页可执行批次 */
+function toggleAllQueue(): void {
+  queueSelectedIds.value = allQueueSelected.value ? [] : queueableBatches.value.map((b) => b.batch_id);
+}
+
+/** 队列项状态徽标样式 */
+function queueBadgeClass(state: string): string {
+  if (state === 'RUNNING') return 'badge info';
+  if (state === 'DONE') return 'badge ok';
+  if (state === 'FAILED') return 'badge err';
+  if (state === 'SKIPPED' || state === 'CANCELLED') return 'badge warn';
+  return 'badge';
+}
+
+/** 队列项补充说明：失败原因 / 批次结果 / 开始时间 */
+function queueItemNote(item: BatchQueueItem): string {
+  if (item.error) return item.error;
+  if (item.batch_status) return statusText(item.batch_status);
+  if (item.started_at) return `开始于 ${formatTime(item.started_at)}`;
+  return '—';
+}
+
+/** 读取后台队列状态 */
+async function loadQueue(): Promise<void> {
+  try {
+    queue.value = await sendMsg('batch.runQueueStatus', undefined);
+  } catch {
+    // 轮询失败保留上一次展示
+  }
+}
+
+/**
+ * 启动队列：按当前页勾选顺序创建队列，后台一个完成自动开始下一个
+ */
+async function startQueue(): Promise<void> {
+  if (queueBusy.value) return;
+  errorText.value = null;
+  feedback.value = null;
+  queueFeedback.value = null;
+  const ids = visibleBatches.value
+    .filter((b) => queueSelectedIds.value.includes(b.batch_id) && canQueueBatch(b))
+    .map((b) => b.batch_id);
+  if (!ids.length) {
+    errorText.value = '请先勾选要依次执行的批次';
+    return;
+  }
+  if (queueRunning.value) {
+    errorText.value = '已有批次队列正在执行，请先取消或等待结束';
+    return;
+  }
+  // 同一客户端同时只能跑一个批次：有活跃批次时先提示停止，避免整队依次被服务端拒绝
+  const activeBatchId = store.state?.active_batch_id;
+  if (activeBatchId) {
+    errorText.value = `⚠ 请先停止当前批次（${activeBatchId.slice(0, 8)}）再启动队列`;
+    conflictBatchId.value = activeBatchId;
+    return;
+  }
+  const ok = await runPrecheck();
+  if (!ok) {
+    errorText.value = `运行前检查未通过：${precheckErrors.value.join('；')}`;
+    return;
+  }
+  queueBusy.value = true;
+  try {
+    queue.value = await sendMsg('batch.runQueue', { batch_ids: ids });
+    queueSelectedIds.value = [];
+    const running = queue.value.items.find((i) => i.state === 'RUNNING');
+    queueFeedback.value = running
+      ? `已开始依次执行 ${queue.value.items.length} 个批次，当前执行 ${running.batch_id.slice(0, 8)}。`
+      : `已创建队列（${queue.value.items.length} 个批次），等待开始。`;
+    await loadBatches();
+    await refreshState().catch(() => undefined);
+  } catch (e) {
+    errorText.value = classifyError(e).text;
+  } finally {
+    queueBusy.value = false;
+  }
+}
+
+/** 取消队列中尚未开始的批次（当前批次继续执行） */
+async function cancelQueue(): Promise<void> {
+  if (queueBusy.value) return;
+  queueBusy.value = true;
+  try {
+    queue.value = await sendMsg('batch.cancelRunQueue', undefined);
+    queueFeedback.value = '已取消队列中尚未开始的批次，当前批次继续执行。';
+  } catch (e) {
+    errorText.value = classifyError(e).text;
+  } finally {
+    queueBusy.value = false;
+  }
+}
+
+/** 清除已结束队列的展示记录 */
+async function dismissQueue(): Promise<void> {
+  await sendMsg('batch.dismissRunQueue', undefined).catch(() => undefined);
+  queue.value = null;
+  queueFeedback.value = null;
+}
+
+// 列表刷新后同步清理已不可勾选的批次 ID，避免开始队列时带上状态已变化的批次
+watch(visibleBatches, (items) => {
+  const selectable = new Set(items.filter(canQueueBatch).map((b) => b.batch_id));
+  queueSelectedIds.value = queueSelectedIds.value.filter((id) => selectable.has(id));
+});
+
+// 队列由执行中变为结束时，给出汇总反馈
+watch(
+  () => queue.value?.active,
+  (active, prev) => {
+    if (prev !== true || active !== false || !queue.value) return;
+    const count = (state: string): number => queue.value!.items.filter((i) => i.state === state).length;
+    queueFeedback.value = `队列执行结束：完成 ${count('DONE')} 个，跳过 ${count('SKIPPED')} 个，失败 ${count('FAILED')} 个，取消 ${count('CANCELLED')} 个。`;
+  },
+);
 
 /**
  * 客户端展示名（管理员跨客户端视图使用，缺失时回退到 client_id 前 8 位）
@@ -517,7 +670,11 @@ onMounted(async () => {
   ]);
   await loadAdminClients();
   await loadBatches();
-  activeBatchRefreshTimer = setInterval(() => void refreshActiveBatches(), 3_000);
+  await loadQueue();
+  activeBatchRefreshTimer = setInterval(() => {
+    void refreshActiveBatches();
+    void loadQueue();
+  }, 3_000);
 });
 
 onUnmounted(() => {
@@ -578,6 +735,47 @@ watch(isAdmin, async () => {
         </div>
       </div>
 
+      <!-- 勾选多个批次依次执行（后台队列，一个完成后自动开始下一个） -->
+      <div v-if="queueableBatches.length" class="card">
+        <div class="form-row" style="align-items:center">
+          <label>依次执行</label>
+          <span class="muted small">已勾选 {{ queueSelectedIds.length }} 个批次；按列表顺序逐个执行，一个完成后自动开始下一个。</span>
+        </div>
+        <div class="btn-row" style="margin-top: 0">
+          <button class="primary" :disabled="!queueSelectedIds.length || queueBusy || queueRunning" @click="startQueue">
+            {{ queueBusy ? '启动中…' : `依次执行已勾选（${queueSelectedIds.length}）` }}
+          </button>
+          <button class="act" :disabled="!queueSelectedIds.length || queueBusy" @click="queueSelectedIds = []">清空勾选</button>
+          <span v-if="queueRunning" class="muted small">队列执行中，结束后才能启动新队列。</span>
+        </div>
+      </div>
+
+      <!-- 队列进度：当前正在执行哪个批次、哪些已完成/跳过 -->
+      <div v-if="queue && queue.items.length" class="card">
+        <h3>
+          批次队列
+          <span v-if="queue.active" class="badge info">执行中</span>
+          <span v-else-if="queueHasRunning" class="badge info">当前批次继续中（队列已取消）</span>
+          <span v-else class="badge">已结束</span>
+        </h3>
+        <table class="list">
+          <thead><tr><th>#</th><th>批次</th><th>状态</th><th>说明</th></tr></thead>
+          <tbody>
+            <tr v-for="(item, idx) in queue.items" :key="item.batch_id">
+              <td class="small">{{ idx + 1 }}</td>
+              <td class="mono small">{{ item.batch_id.slice(0, 8) }}</td>
+              <td><span :class="queueBadgeClass(item.state)">{{ QUEUE_STATE_LABELS[item.state] ?? item.state }}</span></td>
+              <td class="small muted">{{ queueItemNote(item) }}</td>
+            </tr>
+          </tbody>
+        </table>
+        <div class="btn-row">
+          <button v-if="queue.active" class="act danger" :disabled="queueBusy" @click="cancelQueue">取消队列（当前批次继续）</button>
+          <button v-else class="act" :disabled="queueBusy" @click="dismissQueue">关闭队列记录</button>
+        </div>
+        <p v-if="queueFeedback" class="small muted" style="margin-bottom: 0">{{ queueFeedback }}</p>
+      </div>
+
       <div v-if="listLoading" class="muted small">加载中…</div>
       <div v-else-if="!visibleBatches.length" class="empty">
         暂无批次。可在「榜单采集」从历史快照创建 ERP 批次，或在「商品列表」勾选商品创建。
@@ -586,11 +784,21 @@ watch(isAdmin, async () => {
         <table class="list">
           <thead>
             <tr>
+              <th class="snapshot-check"><input type="checkbox" :checked="allQueueSelected" :disabled="!queueableBatches.length" aria-label="全选可执行批次" @change="toggleAllQueue" /></th>
               <th>批次号</th><th v-if="isAdmin">客户端</th><th>创建时间</th><th>进度</th><th>结果</th><th>状态</th><th>起止</th><th></th>
             </tr>
           </thead>
           <tbody>
             <tr v-for="b in visibleBatches" :key="b.batch_id" :class="{ 'row-other': !isMyBatch(b) }">
+              <td class="snapshot-check">
+                <input
+                  v-if="canQueueBatch(b)"
+                  v-model="queueSelectedIds"
+                  type="checkbox"
+                  :value="b.batch_id"
+                  :aria-label="`选择批次 ${b.batch_id}`"
+                />
+              </td>
               <td>
                 <div class="mono">{{ b.batch_id.slice(0, 8) }}</div>
                 <div class="small"><span class="badge info">{{ sourceLabel(b.source_platform ?? b.snapshot?.source_platform) }}</span></div>

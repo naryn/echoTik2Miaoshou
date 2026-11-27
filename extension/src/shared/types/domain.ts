@@ -83,6 +83,12 @@ export interface RankingQuery {
   region: string;
   /** 分类 ID（各平台格式不同：EchoTik 三级 ID 链；FastMoss l1_cid；由 adapter 自行处理） */
   categoryId?: string;
+  /** FastMoss 二级类目 cid；有值时与 categoryId（一级）一起下发，用于类目驱动采集 */
+  l2CategoryId?: string;
+  /** 当前采集使用的类目层级（1/2/3），仅用于上报快照与页面展示 */
+  categoryLevel?: 1 | 2 | 3;
+  /** 当前采集类目路径（一级/二级/三级），仅用于上报快照与页面展示 */
+  categoryName?: string;
   /** 店铺类型：跨境店 / 本土店；未设置代表全部。 */
   sellerType?: 'cross-border' | 'local';
   /** 榜单变体：接口路径末段（products 为商品库列表接口） */
@@ -270,6 +276,24 @@ export interface ProductRankingEntry {
 /** 店铺抓取排序维度：销售额 / 销量 / 上架时间 */
 export type ShopSortKey = 'sale_amount' | 'sold_count' | 'listed_at';
 
+/** 多店铺串行采集进度（仅批量时存在） */
+export interface ShopCollectBatchProgress {
+  /** 本次批量选择的店铺总数 */
+  total: number;
+  /** 当前采集到第几家（1 起） */
+  index: number;
+  /** 已成功走完的店铺数 */
+  completed: number;
+  /** 跳过店铺数（如经店铺详情校验后确认不是跨境店） */
+  skipped?: number;
+  /** 失败店铺数（失败后继续下一家） */
+  failed: number;
+  /** 失败店铺与原因，形如「店铺名/ID：原因」 */
+  errors: string[];
+  /** 队列是否已收尾（取消/中止时可能仍有店铺未执行） */
+  finished: boolean;
+}
+
 /** 店铺抓取运行进度 */
 export interface ShopCollectProgress {
   running: boolean;
@@ -283,10 +307,93 @@ export interface ShopCollectProgress {
   fetched: number;
   /** FastMoss 返回的商品总数（首页回填） */
   total: number | null;
+  /** 因下架被过滤掉、未入库的商品条数 */
+  skipped?: number;
   done: boolean;
   reason?: string;
   /** 本次抓取创建的快照 ID */
   snapshot_id?: string;
+  /** 批量串行采集时的整体进度 */
+  batch?: ShopCollectBatchProgress;
+}
+
+/** FastMoss 类目商家搜索结果条目 */
+export interface ShopSearchItem {
+  /** FastMoss 店铺 ID（seller_id） */
+  shop_id: string;
+  shop_name: string;
+  /** 店铺头像 URL，缺失时为空字符串 */
+  avatar: string;
+  /** 店铺站点，如 MX/US */
+  region: string;
+  /**
+   * 商家搜索口径的店铺类型：1=本土店，2=跨境店。
+   * 来自接口字段；缺失时取本次同步的筛选值。
+   */
+  seller_type: 1 | 2;
+  /** 店铺主营一级类目名称 */
+  category: string;
+  /** 累计销量 */
+  sold_count: number | null;
+  /** 在售商品数 */
+  on_sell_product_count: number | null;
+}
+
+/** FastMoss 店铺搜索一级类目选项 */
+export interface ShopSearchCategory {
+  /** 类目 ID（接口参数 l1_cid） */
+  id: string;
+  name: string;
+}
+
+/**
+ * FastMoss 店铺信息缓存条目（按 seller_id 持久化）。
+ * seller_type 对应店铺详情的 is_cross_board：1=全托管，2=本土，3=跨境。
+ */
+export interface FastMossShopCacheEntry {
+  shop_id: string;
+  shop_name?: string;
+  shop_avatar?: string;
+  region?: string;
+  seller_type: number;
+  updated_at: string;
+  /**
+   * 数据来源：
+   * - watchlist：由「对标店铺」列表同步，类型按服务端口径映射，尚未经 FastMoss 店铺详情核实
+   * - fastmoss（或缺省）：经 /api/shop/v3/base 核实的真实类型
+   */
+  source?: 'watchlist' | 'fastmoss';
+}
+
+/**
+ * FastMoss 商品 → 店铺类型缓存。
+ *
+ * 相似商品列表不带店铺信息，只能进商品详情页拿 seller_id；命中本缓存后
+ * 直接复用，不再访问详情页和店铺详情。
+ */
+export interface FastMossProductShopCacheEntry {
+  product_id: string;
+  shop_id: string;
+  shop_name?: string;
+  region?: string;
+  seller_type: number;
+  updated_at: string;
+}
+
+/** 最近一次类目商家同步结果（后台持久化，店铺采集页直接复用） */
+export interface ShopSearchLastSync {
+  items: ShopSearchItem[];
+  total: number | null;
+  warnings: string[];
+  filters: {
+    region: string;
+    seller_type: 1 | 2;
+    l1_cid: string;
+    /** 类目名称，缓存里没有时缺省 */
+    category_name?: string;
+    pages: number;
+  };
+  fetched_at: string;
 }
 
 /** 榜单适配器合约（多平台实现见 modules/ranking/registry.ts） */
@@ -345,6 +452,29 @@ export interface RunnerCheckpoint {
   /** 最近一次页面探测的证据（诊断用，如命中验证规则/结构信息） */
   last_probe_evidence?: string;
   updated_at: string;
+}
+
+/** 批次串行队列项状态 */
+export type BatchQueueItemState = 'WAITING' | 'RUNNING' | 'DONE' | 'SKIPPED' | 'FAILED' | 'CANCELLED';
+
+/** 批次串行队列项（勾选多个批次依次执行） */
+export interface BatchQueueItem {
+  batch_id: string;
+  state: BatchQueueItemState;
+  /** 启动或执行失败原因 */
+  error?: string;
+  /** 批次终态（DONE 时记录 COMPLETED / COMPLETED_WITH_ERRORS / CANCELLED） */
+  batch_status?: string;
+  started_at?: string;
+  finished_at?: string;
+}
+
+/** 批次串行队列（后台持久化，一个批次完成后自动开始下一个） */
+export interface BatchRunQueue {
+  /** 是否仍会自动推进；全部执行完毕或用户取消后为 false */
+  active: boolean;
+  created_at: string;
+  items: BatchQueueItem[];
 }
 
 /** 客户端身份与连接状态 */

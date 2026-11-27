@@ -46,6 +46,42 @@ def test_entries_upsert_dedupe(client):
     assert history.status_code == 200
 
 
+def test_entry_seller_type_persists_to_product(client):
+    """条目 raw_excerpt.seller_type 会写入商品并随商品列表返回。"""
+    ctx = register_client(client)
+    resp = client.post(
+        "/v1/rank-snapshots",
+        json={
+            "request_id": "req-seller-type",
+            "region": "MX",
+            "ranking_type": "DAILY",
+            "period_start": "2026-11-24",
+            "period_end": "2026-11-24",
+        },
+        headers=ctx["headers"],
+    )
+    snapshot_id = resp.json()["data"]["snapshot_id"]
+    resp = client.post(
+        f"/v1/rank-snapshots/{snapshot_id}/entries:upsert",
+        json={
+            "entries": [
+                {
+                    "external_product_id": "seller-type-1",
+                    "title": "跨境店商品",
+                    "rank_position": 1,
+                    "raw_excerpt": {"seller_type": 3},
+                }
+            ]
+        },
+        headers=ctx["headers"],
+    )
+    assert resp.status_code == 200
+
+    products = client.get("/v1/products", headers=ctx["headers"]).json()["data"]
+    item = next(p for p in products["items"] if p["external_product_id"] == "seller-type-1")
+    assert item["seller_type"] == 3
+
+
 def test_entries_reject_invalid_product_id(client):
     """商品 ID 缺失/非法的条目记入 rejected 且不落库。"""
     ctx = register_client(client)

@@ -269,6 +269,10 @@ export function createApiClient(opts: ApiClientOptions) {
           ranking_type: rankingType,
           ranking_variant: query.rankingVariant ?? null,
           category_id: query.categoryId ?? null,
+          l1_cid: query.source === 'FASTMOSS' ? query.categoryId ?? null : null,
+          l2_cid: query.source === 'FASTMOSS' ? query.l2CategoryId ?? null : null,
+          category_level: query.categoryLevel ?? null,
+          category_name: query.categoryName ?? '',
           period_start: getPeriodStartDate(query) ?? null,
           period_end: query.period?.endDate ?? query.periodEnd ?? null,
           filter_json: payload.filter_json,
@@ -433,8 +437,82 @@ export function createApiClient(opts: ApiClientOptions) {
         p0_count: number;
       }>;
     },
+    /** 同步 FastMoss 一级/二级类目树（供 TK → FastMoss 映射） */
+    syncFastmossCategories(payload: {
+      region: string;
+      categories: Array<{
+        c_code: string;
+        c_name: string;
+        parent_cid?: string | null;
+        level?: number;
+      }>;
+    }) {
+      return request('POST', '/v1/categories/sync', payload, null) as Promise<{
+        upserted: number;
+        region: string;
+      }>;
+    },
+    /** 榜单选品 v3：读取当前应采集的 TK 类目与 FastMoss l1/l2 cid */
+    getRankCategoryPlan(payload: { region?: string; top_n?: number } = {}) {
+      return request('POST', '/v1/selection/rank/plan', payload, null) as Promise<{
+        snapshot: Record<string, unknown> | null;
+        groups: Array<Record<string, unknown>>;
+        collection_plan: Array<{
+          tk_category_key: string;
+          tk_l1_name: string;
+          tk_l2_name: string;
+          tk_l3_name: string;
+          category_level: number;
+          fastmoss_l1_cid: string | null;
+          fastmoss_l2_cid: string | null;
+          mapping_level: string;
+          activity_score: number;
+          high_potential_count: number;
+          keyword_count: number;
+        }>;
+        warnings: string[];
+      }>;
+    },
+    /** 榜单选品 v3：生成榜单选品表 */
+    generateRankQueue(payload: { queue_date?: string; region?: string; force?: boolean } = {}) {
+      return request('POST', '/v1/selection/rank/queue/generate', payload, null) as Promise<{
+        queue_date: string;
+        skipped: boolean;
+        reason?: string;
+        candidate_count: number;
+        p0_count: number;
+        group_count?: number;
+        warnings: string[];
+      }>;
+    },
+    /** 商机中心：上报一次同步快照（热词 + 高潜力商品 + 热销商品） */
+    createMarketSnapshot(payload: {
+      request_id: string;
+      region: string;
+      source_url: string;
+      captured_at: string;
+      is_complete: boolean;
+      warnings: string[];
+      keywords: unknown[];
+      high_potential: unknown[];
+      hot_products: unknown[];
+    }) {
+      return request('POST', '/v1/market/keywords/snapshots', payload, null) as Promise<{
+        snapshot_id: string;
+        region: string;
+        captured_at: string;
+        is_complete: boolean;
+        keyword_count: number;
+        hot_keyword_count: number;
+        undiscovered_keyword_count: number;
+        high_potential_count: number;
+        hot_product_count: number;
+        warnings: string[];
+        created: boolean;
+      }>;
+    },
     /** 查询当日/指定档位队列 */
-    listSelectionQueue(payload: { queue_date?: string; tier?: string }) {
+    listSelectionQueue(payload: { queue_date?: string; tier?: string; table?: 'rank' | 'shop' }) {
       return request(
         'GET',
         `/v1/selection/queue${buildQueryString(payload as Record<string, string | number | boolean | undefined>)}`,
@@ -474,11 +552,148 @@ export function createApiClient(opts: ApiClientOptions) {
         null,
       ) as Promise<{ deleted: string }>;
     },
+    /** 店铺库列表（服务端持久化） */
+    listShopLibrary(payload: {
+      keyword?: string;
+      seller_type?: number;
+      region?: string;
+      limit?: number;
+      offset?: number;
+    } = {}) {
+      return request(
+        'GET',
+        `/v1/shop-library${buildQueryString(payload as Record<string, string | number | boolean | undefined>)}`,
+        null,
+        null,
+      ) as Promise<{
+        items: import('@/shared/types').FastMossShopCacheEntry[];
+        total: number;
+      }>;
+    },
+    /** 批量 upsert 店铺库 */
+    upsertShopLibraryBatch(items: import('@/shared/types/messages').ShopLibraryUpsertItem[]) {
+      return request(
+        'POST',
+        '/v1/shop-library/batch',
+        { items },
+        null,
+      ) as Promise<{ upserted: number }>;
+    },
+    /** 删除店铺库条目 */
+    deleteShopLibrary(shopId: string) {
+      return request(
+        'DELETE',
+        `/v1/shop-library/${encodeURIComponent(shopId)}`,
+        null,
+        null,
+      ) as Promise<{ deleted: string }>;
+    },
+    /** 商品→店铺类型映射（用于预热本地商品缓存） */
+    listProductShopMap(payload: { region?: string; limit?: number } = {}) {
+      return request(
+        'GET',
+        `/v1/shop-library/product-map${buildQueryString(payload as Record<string, string | number | boolean | undefined>)}`,
+        null,
+        null,
+      ) as Promise<{ items: import('@/shared/types/messages').ProductShopMapItem[] }>;
+    },
+    /** 读取业务配置/运行状态（服务端持久化） */
+    getClientSetting(key: 'opportunity_config' | 'opportunity_run_state') {
+      return request('GET', `/v1/client-settings/${key}`, null, null) as Promise<{
+        item: { key: string; value: Record<string, unknown> | null; updated_at: string | null } | null;
+      }>;
+    },
+    /** 写入业务配置/运行状态 */
+    putClientSetting(
+      key: 'opportunity_config' | 'opportunity_run_state',
+      value: Record<string, unknown> | null,
+    ) {
+      return request('PUT', `/v1/client-settings/${key}`, { value }, null) as Promise<{
+        key: string;
+        value: Record<string, unknown> | null;
+        updated_at: string | null;
+      }>;
+    },
+    /** 店铺同步状态列表 */
+    listShopSyncStates() {
+      return request('GET', '/v1/shop-sync-states', null, null) as Promise<{
+        items: Array<{
+          shop_id: string;
+          last_sync_at: number | null;
+          total: number;
+          status_counts: Record<string, number>;
+        }>;
+      }>;
+    },
+    /** 批量写入店铺同步状态 */
+    upsertShopSyncStatesBatch(
+      items: Array<{
+        shop_id: string;
+        last_sync_at: number | null;
+        total: number;
+        status_counts: Record<string, number>;
+      }>,
+    ) {
+      return request('POST', '/v1/shop-sync-states/batch', { items }, null) as Promise<{
+        upserted: number;
+      }>;
+    },
+    /** 商机提报台账列表 */
+    listOpportunitySubmissions(limit = 500) {
+      return request(
+        'GET',
+        `/v1/opportunity/submissions?limit=${limit}`,
+        null,
+        null,
+      ) as Promise<{
+        items: Array<{
+          submission_id: string;
+          opportunity_id: string;
+          platform_item_id: string;
+          shop_id: number;
+          status: string;
+          reason: string;
+          score: number;
+          title: string;
+          at: number;
+          dry_run: boolean;
+        }>;
+      }>;
+    },
+    /** 批量写入商机提报台账 */
+    upsertOpportunitySubmissionsBatch(
+      items: Array<{
+        submission_id: string;
+        opportunity_id: string;
+        platform_item_id: string;
+        shop_id: number;
+        status: string;
+        reason: string;
+        score: number;
+        title: string;
+        at: number;
+        dry_run: boolean;
+      }>,
+    ) {
+      return request('POST', '/v1/opportunity/submissions/batch', { items }, null) as Promise<{
+        upserted: number;
+      }>;
+    },
     /** 待深度验证的候选商品 */
     listDeepVerifyTasks(payload: { limit?: number; stale_hours?: number } = {}) {
       return request(
         'GET',
         `/v1/selection/deep-verify-tasks${buildQueryString(payload as Record<string, string | number | boolean | undefined>)}`,
+        null,
+        null,
+      ) as Promise<{ items: import('@/shared/types/messages').SelectionDeepVerifyTask[] }>;
+    },
+
+    /** 两段式生成第一阶段：按粗评分取榜单候选 top K */
+    listRankDetailTargets(payload: { region?: string; limit?: number } = {}) {
+      return request(
+        'GET',
+        `/v1/selection/rank/detail-targets${buildQueryString(payload as Record<string, string | number | boolean | undefined>)}`,
         null,
         null,
       ) as Promise<{ items: import('@/shared/types/messages').SelectionDeepVerifyTask[] }>;

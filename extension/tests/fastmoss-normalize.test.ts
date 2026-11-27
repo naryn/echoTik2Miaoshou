@@ -2,7 +2,7 @@
  * FastMoss 榜单归一化选品字段单测：增速 / 达人数 / 上架时间 / 达人销量拆分
  */
 import { describe, expect, it } from 'vitest';
-import { normalizeFastMossItem } from '@/modules/fastmoss/normalize';
+import { normalizeFastMossItem, readCrossBorderFlag } from '@/modules/fastmoss/normalize';
 
 describe('normalizeFastMossItem 选品信号字段', () => {
   it('保留增速/达人数/上架时间到 metrics 与 raw_excerpt', () => {
@@ -63,5 +63,20 @@ describe('normalizeFastMossItem 选品信号字段', () => {
     const entry = normalizeFastMossItem({ product_id: '900004', sold_count: 10 }, 'US', 1);
     expect(entry.metrics?.top1_author_share).toBeUndefined();
     expect(entry.metrics?.top3_author_share).toBeUndefined();
+  });
+
+  it('跨境标记写死为 1，并兼容嵌套 shop_info', () => {
+    expect(readCrossBorderFlag({ is_cross_border: '1' })).toBe(true);
+    expect(readCrossBorderFlag({ is_cross_border: '0' })).toBe(false);
+    expect(readCrossBorderFlag({ shop_info: { is_cross_border: 1 } })).toBe(true);
+    expect(readCrossBorderFlag({ product_id: '900005' })).toBeUndefined();
+
+    const entry = normalizeFastMossItem(
+      { product_id: '900005', is_cross_border: '0', shop_info: { seller_id: '700001', name: '本土小店' } },
+      'MX',
+      1,
+    );
+    expect(entry.raw_excerpt?.is_cross_border).toBe('0');
+    expect(entry.shop).toEqual({ id: '700001', name: '本土小店' });
   });
 });

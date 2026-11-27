@@ -12,9 +12,9 @@ import { onMounted, ref } from 'vue';
 import { browser } from 'wxt/browser';
 import { sendMsg } from '@/shared/messaging';
 import type { ClientMe } from '@/shared/types';
-import type { MessageMap } from '@/shared/types/messages';
+import type { MarketCdpTestResult, MessageMap } from '@/shared/types/messages';
 import { DEFAULT_MIAOSHOU_SELECTORS } from '@/modules/miaoshou/adapter';
-import { DEV_SERVER_URL, FIXED_SERVER_URL, outboxPending, storageGet, storageSet } from '@/modules/storage';
+import { DEV_SERVER_URL, FIXED_SERVER_URL, idbClear, outboxPending, storageGet, storageSet } from '@/modules/storage';
 import { loadBehaviorConfig, loadExecConfig, refreshState, saveBehaviorConfig, saveExecConfig, setAuthToken, clearAuthToken, store } from '../store';
 import { classifyError, downloadText, formatTime } from '../utils';
 
@@ -60,6 +60,42 @@ const updateResult = ref<{ version: string; download_url: string; notes: string;
 /** 当前环境（prod=正式 / dev=本地开发） */
 const serverEnv = ref<'prod' | 'dev'>('prod');
 const envSwitching = ref(false);
+
+// ---------------- 商机中心（紫鸟 CDP） ----------------
+/** 紫鸟远程调试地址 */
+const marketEndpoint = ref('http://127.0.0.1:9222');
+/** 连接测试中 */
+const marketTesting = ref(false);
+/** 连接测试结果 */
+const marketTestResult = ref<MarketCdpTestResult | null>(null);
+
+/**
+ * 保存紫鸟调试地址（空值回落到默认 9222）
+ */
+async function saveMarketEndpoint(): Promise<void> {
+  const endpoint = marketEndpoint.value.trim() || 'http://127.0.0.1:9222';
+  await storageSet('market_cdp_endpoint', endpoint);
+  marketEndpoint.value = endpoint;
+  feedback.value = `商机中心调试地址已保存：${endpoint}`;
+}
+
+/**
+ * 连接测试：直接探测调试端口与商机中心页签（不经过服务端）
+ */
+async function testMarketEndpoint(): Promise<void> {
+  marketTesting.value = true;
+  errorText.value = null;
+  try {
+    marketTestResult.value = await sendMsg('market.cdpTest', {
+      endpoint: marketEndpoint.value.trim() || undefined,
+    });
+  } catch (e) {
+    marketTestResult.value = null;
+    errorText.value = `连接测试失败：${classifyError(e).text}`;
+  } finally {
+    marketTesting.value = false;
+  }
+}
 
 /**
  * 切换服务环境：正式→内置生产地址，开发→本地项目服务端地址（localhost:9988）。
@@ -248,12 +284,20 @@ async function manualSync(): Promise<void> {
 }
 
 /**
- * 清理本地缓存（类目缓存/筛选缓存等，不影响远程任务与本地凭证）
+ * 清理本地缓存（类目缓存、店铺库、商品库、最近商品/快照预览等，
+ * 不影响远程任务与本地凭证）
  */
 async function clearCache(): Promise<void> {
   await storageSet('category_cache', null);
   await storageSet('last_filters', {});
-  feedback.value = '本地缓存已清理（未影响远程任务与本地凭证）。';
+  await storageSet('fastmoss_shop_cache', {});
+  await storageSet('fastmoss_product_shop_cache', {});
+  await storageSet('fastmoss_product_shop_cache_at', null);
+  await storageSet('fastmoss_shop_search_last', null);
+  await idbClear('recent_products');
+  await idbClear('snapshot_previews');
+  await idbClear('ui_cached_queries');
+  feedback.value = '本地缓存已清理（店铺库/商品库/类目/最近商品，未影响远程任务与本地凭证）；店铺库会在下次打开店铺库页面时从服务端恢复。';
   await loadDataStats();
 }
 
@@ -327,6 +371,7 @@ onMounted(async () => {
   // 回填当前认证 Token，便于切换或退出
   authTokenEdit.value = (await storageGet('auth_token')) ?? '';
   serverEnv.value = (await storageGet('server_env')) ?? 'prod';
+  marketEndpoint.value = await storageGet('market_cdp_endpoint');
   exec.value = await loadExecConfig();
   behavior.value = await loadBehaviorConfig();
   await Promise.all([loadMe(), checkEnv(), loadTiktokTabs(), loadDataStats(), loadDebugLogs()]);
@@ -375,6 +420,36 @@ onMounted(async () => {
       <div class="small muted">
         开发：<span class="mono">{{ DEV_SERVER_URL }}</span>（本地项目服务端地址）
       </div>
+    </div>
+
+    <!-- 商机中心：紫鸟 CDP 连接设置（同步热词/高潜力/热销） -->
+    <div class="card">
+      <h3>商机中心（紫鸟 CDP）</h3>
+      <div class="form-row">
+        <label>调试地址</label>
+        <input v-model="marketEndpoint" placeholder="http://127.0.0.1:9222" style="max-width: 240px" />
+        <button class="act" @click="saveMarketEndpoint">保存</button>
+        <button class="act" :disabled="marketTesting" @click="testMarketEndpoint">
+          {{ marketTesting ? '测试中…' : '连接测试' }}
+        </button>
+      </div>
+      <p class="small muted" style="margin-bottom: 4px">
+        紫鸟需以 <span class="mono">--remote-debugging-port=9222 --remote-allow-origins=*</span> 启动，并在其中打开商机中心页面。
+      </p>
+      <template v-if="marketTestResult">
+        <p
+          class="small"
+          :style="{ color: marketTestResult.ok ? '#166534' : '#b91c1c', margin: '0 0 4px' }"
+        >
+          {{ marketTestResult.ok ? `连接成功（${marketTestResult.browser || '未知版本'}）` : `连接失败：${marketTestResult.reason ?? '未知原因'}` }}
+        </p>
+        <p v-if="marketTestResult.target_url" class="small muted" style="margin: 0 0 4px; word-break: break-all">
+          页签：{{ marketTestResult.target_url }}
+        </p>
+        <p v-if="marketTestResult.ok" class="small muted" style="margin: 0">
+          登录态：{{ marketTestResult.logged_in === null ? '未知' : marketTestResult.logged_in ? '已登录' : '未登录' }}
+        </p>
+      </template>
     </div>
 
     <div class="card">

@@ -83,6 +83,10 @@ export default defineContentScript({
           })(msg.payload as { path: string; params?: Record<string, string | number>; method?: 'GET' | 'POST'; body?: unknown; headers?: Record<string, string> }, null);
         case 'fastmoss.readPageSelection':
           return wrapHandler<'fastmoss.readPageSelection'>(async () => readPageSelection())(undefined, null);
+        case 'fastmoss.setShopSellerType':
+          return wrapHandler<'fastmoss.setShopSellerType'>(async (payload) =>
+            setShopSellerType(payload.label),
+          )(msg.payload as { label: '跨境店' | '本土店' | '不限' }, null);
         case 'fastmoss.checkLogin':
           return wrapHandler<'fastmoss.checkLogin'>(async () => checkLogin())(undefined, null);
         case 'fastmoss.checkChallenge':
@@ -137,6 +141,120 @@ export default defineContentScript({
         window.addEventListener('message', onMessage);
         window.postMessage({ ...req, nonce }, location.origin);
       });
+    }
+
+    /** 卖家类型筛选项文案 */
+    type ShopSellerTypeLabel = '跨境店' | '本土店' | '不限';
+
+    /** 判断元素是否有可见尺寸 */
+    function isVisibleElement(el: HTMLElement): boolean {
+      const rect = el.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return false;
+      const style = window.getComputedStyle(el);
+      return style.display !== 'none' && style.visibility !== 'hidden' && Number(style.opacity) > 0;
+    }
+
+    /** 简单延时 */
+    async function sleep(ms: number): Promise<void> {
+      await new Promise((resolve) => setTimeout(resolve, ms));
+    }
+
+    /** 轮询等待元素出现 */
+    async function waitForElement<T>(finder: () => T | null, timeoutMs: number): Promise<T | null> {
+      const start = Date.now();
+      while (Date.now() - start < timeoutMs) {
+        const found = finder();
+        if (found) return found;
+        await sleep(100);
+      }
+      return null;
+    }
+
+    /** 找到「卖家类型」筛选按钮 */
+    function findSellerTypeButton(): HTMLButtonElement | null {
+      return (
+        [...document.querySelectorAll<HTMLButtonElement>('button')].find((btn) =>
+          (btn.textContent ?? '').includes('卖家类型'),
+        ) ?? null
+      );
+    }
+
+    /** 找到下拉中目标选项 */
+    function findSellerTypeOption(label: ShopSellerTypeLabel): HTMLElement | null {
+      const nodes = [
+        ...document.querySelectorAll<HTMLElement>(
+          '[role^="menuitem"],[role="option"],[role="radio"],[data-radix-collection-item],button,li,div,label',
+        ),
+      ].filter((el) => {
+        if (!isVisibleElement(el)) return false;
+        const text = (el.textContent ?? '').replace(/\s+/g, '');
+        return text === label || (text.startsWith(label) && text.length <= label.length + 3);
+      });
+      // 优先带 role 的选项，其次取末尾的可见节点
+      return nodes.find((el) => el.getAttribute('role')) ?? nodes[nodes.length - 1] ?? null;
+    }
+
+    /** 派发指针事件，兼容 Radix 弹层 */
+    function dispatchPointer(el: HTMLElement, type: 'pointerdown' | 'pointerup'): void {
+      el.dispatchEvent(
+        new PointerEvent(type, {
+          bubbles: true,
+          cancelable: true,
+          view: window,
+          pointerId: 1,
+          pointerType: 'mouse',
+          button: 0,
+          buttons: type === 'pointerdown' ? 1 : 0,
+        }),
+      );
+    }
+
+    /** 打开卖家类型下拉并选中目标值 */
+    async function setShopSellerType(
+      label: ShopSellerTypeLabel,
+    ): Promise<{ applied: boolean; current: string; diagnostics?: string }> {
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const button = await waitForElement(findSellerTypeButton, 2_000);
+        if (!button) return { applied: false, current: '', diagnostics: '未找到“卖家类型”按钮' };
+        if ((button.textContent ?? '').includes(label)) return { applied: true, current: label };
+
+        // 不同版本 FastMoss 打开下拉的方式不一致，先 click 再 pointerdown
+        button.click();
+        let option = await waitForElement(() => findSellerTypeOption(label), 600);
+        if (!option) {
+          dispatchPointer(button, 'pointerdown');
+          dispatchPointer(button, 'pointerup');
+          option = await waitForElement(() => findSellerTypeOption(label), 1_500);
+        }
+        if (!option) {
+          if (attempt === 1) {
+            return {
+              applied: false,
+              current: (button.textContent ?? '').trim(),
+              diagnostics: `未找到选项“${label}”`,
+            };
+          }
+          await sleep(500);
+          continue;
+        }
+
+        dispatchPointer(option, 'pointerdown');
+        dispatchPointer(option, 'pointerup');
+        option.click();
+
+        const changed = await waitForElement(() => {
+          const current = findSellerTypeButton();
+          return current && (current.textContent ?? '').includes(label) ? current : null;
+        }, 2_000);
+        if (changed) return { applied: true, current: label };
+
+        await sleep(500);
+      }
+      return {
+        applied: false,
+        current: (findSellerTypeButton()?.textContent ?? '').trim(),
+        diagnostics: '选择后页面未切换',
+      };
     }
 
     /**

@@ -296,3 +296,29 @@ export function extractRegion(calls: CapturedDetail[]): string | undefined {
   }
   return undefined;
 }
+
+/**
+ * 从捕获到的详情接口中提取商品关联店铺 ID（base/baseInfo 的 shop.seller_id）。
+ * 用于进入店铺详情页判断店铺类型（写死要求：只收跨境店）。
+ * @param calls 捕获到的详情接口
+ */
+export function extractShopId(calls: CapturedDetail[]): string | undefined {
+  const asShopId = (value: unknown): string | undefined => {
+    const text = value === undefined || value === null ? '' : String(value);
+    return /^\d{5,}$/.test(text) ? text : undefined;
+  };
+  for (const call of calls) {
+    if (!call.url.includes('/api/goods/v3/base')) continue;
+    const body = call.fullBody;
+    if (!body || typeof body !== 'object') continue;
+    const data = (body as { data?: unknown }).data;
+    const record = (data && typeof data === 'object' ? data : {}) as Record<string, unknown>;
+    const product = record.product as Record<string, unknown> | undefined;
+    const shop = (record.shop ?? product?.shop) as Record<string, unknown> | undefined;
+    const shopId = asShopId(
+      record.seller_id ?? product?.seller_id ?? shop?.seller_id ?? shop?.shop_id ?? shop?.id,
+    );
+    if (shopId) return shopId;
+  }
+  return undefined;
+}

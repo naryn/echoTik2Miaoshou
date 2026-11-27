@@ -38,6 +38,12 @@ def create_snapshot(
     period_start: str | None = None,
     period_end: str | None = None,
     filter_json: dict | None = None,
+    date_type: int = -1,
+    d_type: int = 28,
+    l1_cid: str | None = None,
+    l2_cid: str | None = None,
+    category_level: int | None = None,
+    category_name: str = "",
 ) -> tuple[RankSnapshot, bool]:
     """创建榜单快照；request_id 幂等，重复请求返回同一快照。
 
@@ -60,6 +66,12 @@ def create_snapshot(
         period_start=period_start,
         period_end=period_end,
         filter_json=filter_json or {},
+        date_type=date_type,
+        d_type=d_type,
+        l1_cid=l1_cid,
+        l2_cid=l2_cid,
+        category_level=category_level,
+        category_name=category_name,
         status="CAPTURING",
         capture_started_at=utcnow(),
     )
@@ -138,6 +150,15 @@ def upsert_entries(db: Session, snapshot: RankSnapshot, entries: list[dict]) -> 
         product.title = item.get("title") or product.title
         product.shop_id = item.get("shop_id") or product.shop_id
         product.shop_name = item.get("shop_name") or product.shop_name
+        seller_type = item.get("seller_type")
+        if seller_type is None and isinstance(item.get("raw_excerpt"), dict):
+            seller_type = item["raw_excerpt"].get("seller_type")
+        try:
+            seller_type_int = int(seller_type)  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            seller_type_int = 0
+        if seller_type_int in (1, 2, 3):
+            product.seller_type = seller_type_int
         product.image_url = item.get("image_url") or product.image_url
         product.detail_url = item.get("detail_url") or product.detail_url
         product.last_seen_at = now

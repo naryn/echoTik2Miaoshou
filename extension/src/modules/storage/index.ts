@@ -5,14 +5,44 @@
  */
 import { browser } from 'wxt/browser';
 import type {
+  BatchRunQueue,
   BehaviorConfig,
   CategoryNode,
   ClientIdentity,
   ExecConfig,
-  FilterPreset,
+  FastMossShopCacheEntry,
+  FastMossProductShopCacheEntry,
+  LlmConfig,
+  OpportunityConfig,
+  OpportunityRunState,
   RunnerCheckpoint,
+  ShopSearchCategory,
+  ShopSearchLastSync,
+  ShopSyncState,
+  SubmissionLedgerRecord,
 } from '@/shared/types';
 import { DEFAULT_BEHAVIOR_CONFIG, DEFAULT_EXEC_CONFIG } from '@/shared/types';
+
+/** 商机提报默认配置 */
+export const DEFAULT_OPPORTUNITY_CONFIG: OpportunityConfig = {
+  site: 'MX',
+  shopId: null,
+  pickPerOpportunity: 5,
+  opportunitiesPerCluster: 10,
+  dryRun: true,
+  minScore: 60,
+  maxSubmissions: 200,
+  submitIntervalMs: 1500,
+};
+
+/** 本地 LLM 默认配置 */
+export const DEFAULT_LLM_CONFIG: LlmConfig = {
+  base_url: 'http://127.0.0.1:11434',
+  model: 'qwen3:14b',
+  embed_model: 'bge-m3',
+  timeout_ms: 60_000,
+};
+
 
 /** 插件内置的生产 API 地址；不向最终用户开放编辑入口。 */
 export const FIXED_SERVER_URL = 'http://39.102.73.231:8010';
@@ -33,6 +63,8 @@ export const STORAGE_DEFAULTS = {
   active_batch_id: null as string | null,
   active_task_id: null as string | null,
   runner_checkpoint: null as RunnerCheckpoint | null,
+  /** 批次串行队列（任务页勾选多个批次依次执行） */
+  batch_run_queue: null as BatchRunQueue | null,
   widget_preferences_by_origin: {} as Record<
     string,
     { x?: number; y?: number; collapsed?: boolean; hidden?: boolean }
@@ -46,8 +78,19 @@ export const STORAGE_DEFAULTS = {
   category_cache_en: null as { items: CategoryNode[]; fetched_at: string } | null,
   /** FastMoss 一级类目缓存，与 EchoTik 类目树严格分离。 */
   fastmoss_category_cache: null as { items: CategoryNode[]; fetched_at: string } | null,
-  /** 榜单筛选预设 */
-  filter_presets: [] as FilterPreset[],
+  /** FastMoss 店铺搜索的一级类目缓存（按站点，24 小时） */
+  fastmoss_shop_search_categories: {} as Record<
+    string,
+    { items: ShopSearchCategory[]; fetched_at: string }
+  >,
+  /** 最近一次类目商家同步结果（店铺采集页复用，仅保留最近一次） */
+  fastmoss_shop_search_last: null as ShopSearchLastSync | null,
+  /** FastMoss 店铺类型缓存（seller_id → 店铺信息；seller_type 1=全托管 2=本土 3=跨境） */
+  fastmoss_shop_cache: {} as Record<string, FastMossShopCacheEntry>,
+  /** FastMoss 商品店铺类型缓存（product_id → 店铺类型；命中后不再访问商品详情页） */
+  fastmoss_product_shop_cache: {} as Record<string, FastMossProductShopCacheEntry>,
+  /** 商品店铺缓存最近一次从服务端预热的时间戳（毫秒） */
+  fastmoss_product_shop_cache_at: null as number | null,
   /** 执行参数（规范 §3.7） */
   exec_config: DEFAULT_EXEC_CONFIG as ExecConfig,
   /** 行为配置（规范 §3.7） */
@@ -66,6 +109,18 @@ export const STORAGE_DEFAULTS = {
   update_notice: null as { version: string; download_url: string; notes: string } | null,
   /** 上次检查插件更新的时间戳（毫秒） */
   update_checked_at: null as number | null,
+  /** 紫鸟浏览器远程调试地址（商机中心 CDP 同步用） */
+  market_cdp_endpoint: 'http://127.0.0.1:9222' as string,
+  /** 妙手商机提报配置（站点/店铺/类目/试运行等） */
+  opportunity_config: DEFAULT_OPPORTUNITY_CONFIG as OpportunityConfig,
+  /** 商机运行检查点与最近一次运行摘要 */
+  opportunity_run_state: null as OpportunityRunState | null,
+  /** 提报台账（最近 500 条） */
+  opportunity_submissions: [] as SubmissionLedgerRecord[],
+  /** 每个店铺的商品同步状态（按 shopId 索引） */
+  shop_sync_state: {} as Record<string, ShopSyncState>,
+  /** 本地 LLM 配置（Ollama 地址/模型） */
+  llm_config: DEFAULT_LLM_CONFIG as LlmConfig,
 };
 
 export type StorageKey = keyof typeof STORAGE_DEFAULTS;
@@ -132,8 +187,8 @@ export async function saveClientIdentity(id: Partial<ClientIdentity>): Promise<v
 // ---------------- IndexedDB ----------------
 
 const DB_NAME = 'echotik_miaoshou_collector';
-/** v3：移除本地商品库（商品列表统一改读服务端） */
-const DB_VERSION = 3;
+/** v4：新增妙手商机提报所需的店铺商品库、LLM 分数缓存、商机快照 */
+const DB_VERSION = 4;
 
 /** IndexedDB store 名称枚举 */
 export const IDB_STORES = [
@@ -142,6 +197,9 @@ export const IDB_STORES = [
   'outbox_events',
   'recent_task_checks',
   'ui_cached_queries',
+  'shop_products',
+  'llm_score_cache',
+  'opportunity_snapshots',
 ] as const;
 export type IdbStore = (typeof IDB_STORES)[number];
 
@@ -215,6 +273,36 @@ async function withStore<T>(
  */
 export function idbPut<T>(store: IdbStore, value: T): Promise<IDBValidKey> {
   return withStore(store, 'readwrite', (os) => os.put(value as never));
+}
+
+/**
+ * 批量写入（单事务，适合整店商品替换）
+ * @param store store 名
+ * @param values 记录数组
+ */
+export async function idbPutAll<T>(store: IdbStore, values: T[]): Promise<void> {
+  if (!values.length) return;
+  const db = await openDb();
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(store, 'readwrite');
+      const os = tx.objectStore(store);
+      for (const value of values) os.put(value as never);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(tx.error);
+    });
+  } finally {
+    db.close();
+  }
+}
+
+/**
+ * 清空 store
+ * @param store store 名
+ */
+export function idbClear(store: IdbStore): Promise<undefined> {
+  return withStore(store, 'readwrite', (os) => os.clear());
 }
 
 /**

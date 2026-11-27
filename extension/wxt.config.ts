@@ -10,10 +10,19 @@ export default defineConfig({
   modules: ['@wxt-dev/module-vue'],
   manifest: {
     name: 'TK 采集助手',
-    version: '0.2.0',
+    version: '0.3.0',
     description: 'EchoTik 榜单采集并联动 TikTok/妙手 ERP 的浏览器端工具',
     minimum_chrome_version: '120',
-    permissions: ['storage', 'tabs', 'scripting', 'alarms', 'notifications', 'system.display'],
+    permissions: [
+      'storage',
+      'tabs',
+      'scripting',
+      'alarms',
+      'notifications',
+      'system.display',
+      // 去掉扩展直连本地 Ollama 时携带的 Origin 头（Ollama 默认只放行 localhost，否则 403）
+      'declarativeNetRequestWithHostAccess',
+    ],
     host_permissions: [
       'https://echotik.live/*',
       'https://*.echotik.live/*',
@@ -27,6 +36,8 @@ export default defineConfig({
       // 本地开发服务端（设置页「开发」环境）
       'http://localhost:9988/*',
       'http://127.0.0.1:9988/*',
+      // 紫鸟浏览器远程调试端口（商机中心 CDP 同步）
+      'http://127.0.0.1:9222/*',
       // 全站图片收集：任意网页图片右上角上传按钮所需的下载权限
       '<all_urls>',
     ],

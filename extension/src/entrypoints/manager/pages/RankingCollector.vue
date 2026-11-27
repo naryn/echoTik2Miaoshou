@@ -124,7 +124,7 @@ function createFilterForm(source: RankingSource, perPage: number, maxPages: numb
   return {
     source,
     region: 'MX',
-    sellerType: '',
+    sellerType: 'cross-border',
     cat1: '',
     cat2: '',
     cat3: '',
@@ -287,12 +287,53 @@ const REASON_TEXT: Record<string, string> = {
   DUPLICATE_PAGE: '连续重复页',
   CANCELLED: '用户取消（已保存部分标 PARTIAL）',
   PERMISSION_LIMIT: '会员/访客权限限制，已保存已抓部分（PARTIAL）',
+  FAILED_PERMISSION_LIMIT:
+    'FastMoss 登录失效或账号无榜单权限（MAG_AUTH）；请在扩展打开的 FastMoss 标签页登录有权限的账号后重试',
+  VERIFYING_SHOPS: '正在校验榜单商品所属店铺类型…',
+  SUPPLEMENTING_SIMILAR: '正在补采详情页「相似商品」…',
+  SIMILAR_SUPPLEMENTED: '榜单无更多数据，已补采详情页相似商品',
   MAX_PAGES: '达到页数上限',
   UPLOAD_PARTIAL: '部分上传失败（标 PARTIAL）',
   REFRESHING_FASTMOSS: '正在刷新 FastMoss 榜单页并检查验证状态',
   WAITING_VERIFICATION: 'FastMoss 出现滑块/人机验证；请在 FastMoss 页面完成验证后重新获取',
   FAILED: '采集失败（失败原因见批量采集提示）',
 };
+
+/** 相似商品补采结束/跳过原因文案 */
+const SIMILAR_STOP_TEXT: Record<string, string> = {
+  LIMIT: '已补满目标数量',
+  BUDGET: '达到补采时间上限（60 秒），提前结束',
+  RISK: '触发风控，提前结束',
+  AUTH: '会员额度/登录权限限制，提前结束',
+  CANCELLED: '已取消',
+  ERROR: '请求失败，提前结束',
+  DONE: '种子已全部处理',
+  NO_DATA: '相似列表无更多数据',
+  SKIPPED_PRODUCTS_LIST: '商品库不是榜单，未补采',
+  SKIPPED_NO_ENTRIES: '榜单无商品，未补采',
+  SKIPPED_LIMIT: '榜单已达采集数量，未补采',
+};
+
+/** 采集明细：榜单原始条数、店铺校验过滤、相似商品补采/跳过数量 */
+const statsText = computed(() => {
+  const s = progress.value?.stats;
+  if (!s || (!s.rank && !s.similarStop)) return '';
+  const parts: string[] = [];
+  if (s.rank) {
+    parts.push(
+      s.removed > 0
+        ? `榜单 ${s.rank} 条 → 店铺校验保留 ${s.kept} 条（移除非跨境 ${s.removed} 条）`
+        : `榜单 ${s.rank} 条 → 店铺校验保留 ${s.kept} 条（无移除）`,
+    );
+  }
+  if (s.similarStop) {
+    const detail = s.similarStop.startsWith('SKIPPED')
+      ? SIMILAR_STOP_TEXT[s.similarStop] ?? s.similarStop
+      : `扫描 ${s.similarScanned} 条，跳过 ${s.similarSkipped} 条，收录 ${s.similarAdded} 条（${SIMILAR_STOP_TEXT[s.similarStop] ?? s.similarStop}）`;
+    parts.push(`相似商品：${detail}`);
+  }
+  return parts.join(' · ');
+});
 
 // ---------------- 运行/预览/预设状态 ----------------
 
@@ -311,7 +352,24 @@ interface SelfTestItem {
 const selfTesting = ref(false);
 const selfTestResults = ref<SelfTestItem[]>([]);
 /** 采集进度（轮询 ranking.getProgress） */
-const progress = ref<{ running: boolean; fetched: number; limit: number; page: number; done: boolean; reason?: string } | null>(null);
+const progress = ref<{
+  running: boolean;
+  fetched: number;
+  limit: number;
+  page: number;
+  done: boolean;
+  reason?: string;
+  stats?: {
+    rank: number;
+    kept: number;
+    removed: number;
+    similarSeeds: number;
+    similarScanned: number;
+    similarSkipped: number;
+    similarAdded: number;
+    similarStop: string;
+  };
+} | null>(null);
 /** 操作反馈/错误 */
 const feedback = ref<string | null>(null);
 const errorText = ref<string | null>(null);
@@ -364,6 +422,7 @@ function buildQuery(): RankingQuery {
       region: f.region,
       categoryId,
       rankingVariant: f.variant,
+      sellerType: 'cross-border',
       period: { type: 'products', periodDays: f.dateRange },
       sortBy: f.sortBy || undefined,
       startRank: f.startRank,
@@ -377,7 +436,7 @@ function buildQuery(): RankingQuery {
     source: f.source,
     region: f.region,
     categoryId,
-    sellerType: f.sellerType || undefined,
+    sellerType: 'cross-border',
     rankingVariant: f.variant,
     period: { type: f.timeType, startDate },
     sortBy: f.sortBy || undefined,
@@ -470,6 +529,7 @@ function buildSelfTestQuery(variant: string): RankingQuery {
       region: f.region,
       categoryId,
       rankingVariant: variant,
+      sellerType: 'cross-border',
       period: { type: 'products', periodDays: f.dateRange || 7 },
       startRank: 1,
       limit: 1,
@@ -481,7 +541,7 @@ function buildSelfTestQuery(variant: string): RankingQuery {
     source: f.source,
     region: f.region,
     categoryId,
-    sellerType: f.sellerType || undefined,
+    sellerType: 'cross-border',
     rankingVariant: variant,
     period: { type: f.timeType, startDate },
     startRank: 1,
@@ -622,7 +682,7 @@ function applyPreset(p: RankingPreset): void {
   activeSource.value = src;
   const f = forms[src] ?? forms.ECHOTIK;
   f.region = q.region;
-  f.sellerType = q.sellerType ?? '';
+  f.sellerType = 'cross-border';
   f.variant = String(q.rankingVariant ?? f.variant);
   f.timeType = String(q.rankingType ?? f.timeType);
   f.dateRange = q.dateRange ?? f.dateRange;
@@ -724,6 +784,7 @@ async function recollect(s: SnapshotSummary): Promise<void> {
     source: (s.source_platform as RankingSource) ?? form.value.source,
     region: s.region ?? form.value.region,
     categoryId: s.category_id ?? undefined,
+    sellerType: 'cross-border',
     rankingType: s.ranking_type ?? 'daily',
     rankingVariant: s.ranking_variant ?? 'top-sold',
     periodStart: s.period_start ?? undefined,
@@ -853,9 +914,9 @@ onUnmounted(() => {
 
       <div class="form-row">
         <label>店铺类型</label>
-        <label><input v-model="form.sellerType" type="radio" value="" /> 全部</label>
+        <label><input v-model="form.sellerType" type="radio" value="" disabled /> 全部</label>
         <label><input v-model="form.sellerType" type="radio" value="cross-border" /> 跨境店</label>
-        <label><input v-model="form.sellerType" type="radio" value="local" /> 本土店</label>
+        <label><input v-model="form.sellerType" type="radio" value="local" disabled /> 本土店</label>
       </div>
 
       <div class="form-row" v-if="form.source === 'FASTMOSS'">
@@ -1068,8 +1129,8 @@ onUnmounted(() => {
       <div class="small">
         已抓 {{ progress.fetched }} / {{ progress.limit }} · 第 {{ progress.page }} 页
         <template v-if="progress.reason"> · {{ progress.done ? '结束原因' : '当前状态' }}：{{ REASON_TEXT[progress.reason] ?? progress.reason }}</template>
-        <span class="muted"> · 重复与非法条目由适配器自动去重/跳过，未单独计数。</span>
       </div>
+      <div v-if="statsText" class="small muted" style="margin-top: 4px">{{ statsText }}</div>
       <div class="btn-row" v-if="progress.running">
         <button class="act danger" @click="cancelCollect">取消后续分页（已抓保留并标 PARTIAL）</button>
       </div>

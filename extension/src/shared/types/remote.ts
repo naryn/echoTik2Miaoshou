@@ -146,6 +146,8 @@ export const ProductItemSchema = z.object({
   title: z.string().nullable().optional(),
   shop_id: z.string().nullable().optional(),
   shop_name: z.string().nullable().optional(),
+  /** 店铺类型：0=未知 1=全托管 2=本土 3=跨境 */
+  seller_type: z.number().nullable().optional(),
   image_url: z.string().nullable().optional(),
   detail_url: z.string().nullable().optional(),
   first_seen_at: z.string().nullable().optional(),

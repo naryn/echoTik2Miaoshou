@@ -8,6 +8,7 @@ import {
   extractShopGoodsPage,
   isOnSale,
   normalizeShopItem,
+  normalizeShopTargets,
   parseShopTarget,
   shopSortOrder,
 } from '@/modules/fastmoss/shop';
@@ -26,6 +27,27 @@ describe('parseShopTarget', () => {
 
   it('无法识别时给出明确错误', () => {
     expect(() => parseShopTarget('https://www.fastmoss.com/zh/e-commerce/detail/1')).toThrow('无法识别店铺 ID');
+  });
+});
+
+describe('normalizeShopTargets', () => {
+  const shopA = 'https://www.fastmoss.com/zh/shop-marketing/detail/8648709367591569325';
+  const shopB = '7123456789012345678';
+
+  it('按勾选顺序保留店铺，重复链接只保留一次', () => {
+    const targets = normalizeShopTargets([shopA, shopB, shopA, '8648709367591569325']);
+    expect(targets.map((t) => t.shopId)).toEqual(['8648709367591569325', '7123456789012345678']);
+    expect(targets[1]!.shopUrl).toBe('https://www.fastmoss.com/zh/shop-marketing/detail/7123456789012345678');
+  });
+
+  it('空列表返回空数组', () => {
+    expect(normalizeShopTargets([])).toEqual([]);
+  });
+
+  it('任一链接无法识别时直接报错', () => {
+    expect(() => normalizeShopTargets([shopA, 'https://www.fastmoss.com/zh/e-commerce/detail/1'])).toThrow(
+      '无法识别店铺 ID',
+    );
   });
 });
 

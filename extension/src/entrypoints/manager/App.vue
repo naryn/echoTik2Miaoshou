@@ -28,6 +28,7 @@ const navRoutes = computed(() => [
   ...(isAdmin.value ? [{ to: '/selection', label: '选品' }] : []),
   { to: '/ranking', label: '榜单采集' },
   { to: '/shop', label: '店铺抓取' },
+  { to: '/shops', label: '店铺库' },
   { to: '/ranking-history', label: '历史榜单' },
   { to: '/products', label: '商品列表' },
   { to: '/pricing', label: '定价' },

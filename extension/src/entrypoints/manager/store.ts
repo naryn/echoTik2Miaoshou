@@ -2,17 +2,12 @@
  * 管理台全局状态 store（简单 reactive 实现，无 pinia）
  * - 与 background 的消息 client（Promise 化封装 + 状态订阅）
  * - 刷新/关闭侧栏不影响批次运行（权威状态在 background/远程）
- * - 筛选预设 CRUD 与执行/行为配置（chrome.storage.local）
+ * - 筛选预设已统一走服务端，执行/行为配置保留本地
  */
 import { reactive } from 'vue';
 import { browser } from 'wxt/browser';
 import { sendMsg } from '@/shared/messaging';
-import type {
-  BehaviorConfig,
-  ExecConfig,
-  FilterPreset,
-  RuntimePublicState,
-} from '@/shared/types';
+import type { BehaviorConfig, ExecConfig, RuntimePublicState } from '@/shared/types';
 import { DEFAULT_BEHAVIOR_CONFIG, DEFAULT_EXEC_CONFIG } from '@/shared/types';
 import { storageGet, storageSet } from '@/modules/storage';
 
@@ -106,38 +101,6 @@ export async function resumeRunner(): Promise<void> {
  */
 export async function locateWorkerTab(): Promise<void> {
   await sendMsg('widget.locateWorkerTab', undefined);
-}
-
-// ---------------- 筛选预设 CRUD（chrome.storage.local，规范 §3.3） ----------------
-
-/**
- * 读取全部筛选预设
- */
-export async function listPresets(): Promise<FilterPreset[]> {
-  return storageGet('filter_presets');
-}
-
-/**
- * 保存筛选预设（同名覆盖）
- * @param preset 预设
- */
-export async function savePreset(preset: FilterPreset): Promise<FilterPreset[]> {
-  const all = await storageGet('filter_presets');
-  const idx = all.findIndex((p) => p.name === preset.name);
-  if (idx >= 0) all[idx] = preset;
-  else all.push(preset);
-  await storageSet('filter_presets', all);
-  return all;
-}
-
-/**
- * 删除筛选预设
- * @param name 预设名
- */
-export async function deletePreset(name: string): Promise<FilterPreset[]> {
-  const all = (await storageGet('filter_presets')).filter((p) => p.name !== name);
-  await storageSet('filter_presets', all);
-  return all;
 }
 
 // ---------------- 执行/行为配置（规范 §3.7） ----------------

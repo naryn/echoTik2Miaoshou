@@ -114,6 +114,8 @@ class Product(Base):
     title: Mapped[str] = mapped_column(Text, default="")
     shop_id: Mapped[str] = mapped_column(String(128), default="")
     shop_name: Mapped[str] = mapped_column(String(256), default="")
+    # 店铺类型：0=未知 1=全托管 2=本土 3=跨境（写死只允许跨境店商品入库）
+    seller_type: Mapped[int] = mapped_column(Integer, default=0)
     image_url: Mapped[str] = mapped_column(Text, default="")
     detail_url: Mapped[str] = mapped_column(Text, default="")
     first_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
@@ -137,12 +139,17 @@ class Category(Base):
     name: Mapped[str] = mapped_column(String(256), default="")
     level: Mapped[int] = mapped_column(Integer, default=1)
     name_slug: Mapped[str] = mapped_column(String(256), default="")
+    # 类目全路径（如 "居家日用/节庆及派对用品/背景、横幅"），FastMoss 类目树同步时写入
+    path: Mapped[str] = mapped_column(String(512), default="")
 
 
 class RankSnapshot(Base):
     """一次榜单获取的快照（request_id 幂等）。"""
 
     __tablename__ = "rank_snapshots"
+    __table_args__ = (
+        Index("ix_rank_snapshots_client_type_date", "client_id", "ranking_type", "date_type"),
+    )
 
     snapshot_id: Mapped[str] = mapped_column(String(64), primary_key=True, default=lambda: new_id("snap"))
     client_id: Mapped[str] = mapped_column(ForeignKey("collector_clients.client_id"), nullable=False, index=True)
@@ -155,6 +162,14 @@ class RankSnapshot(Base):
     ranking_type: Mapped[str] = mapped_column(String(32), nullable=False)
     ranking_variant: Mapped[str | None] = mapped_column(String(32), nullable=True)
     category_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    # 显式记录采集口径：店铺近 7 天为 date_type=-1 & d_type=7，其余榜单默认 -1 / 28
+    date_type: Mapped[int] = mapped_column(Integer, nullable=False, default=-1)
+    d_type: Mapped[int] = mapped_column(Integer, nullable=False, default=28)
+    # FastMoss 类目驱动采集使用二级 cid（接口无三级 cid），三级名称用于结果过滤
+    l1_cid: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    l2_cid: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    category_level: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    category_name: Mapped[str] = mapped_column(String(256), default="")
     period_start: Mapped[str | None] = mapped_column(String(32), nullable=True)
     period_end: Mapped[str | None] = mapped_column(String(32), nullable=True)
     capture_started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
@@ -335,7 +350,108 @@ class WatchlistShop(Base):
     fastmoss_shop_id: Mapped[str] = mapped_column(String(128), nullable=False)
     shop_name: Mapped[str] = mapped_column(String(256), default="")
     region: Mapped[str] = mapped_column(String(16), default="")
+    seller_type: Mapped[int] = mapped_column(Integer, nullable=False, default=2)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class ShopLibrary(Base):
+    """店铺库：采集/同步到的 FastMoss 店铺及其类型（按 client_id 隔离）。
+
+    seller_type 采用 FastMoss 口径：0=未知，1=全托管，2=本土，3=跨境。
+    source=watchlist 表示类型来自对标店铺列表的推断值，尚未经店铺详情核实。
+    """
+
+    __tablename__ = "shop_library"
+    __table_args__ = (
+        UniqueConstraint("client_id", "shop_id", name="uq_shop_library_client_shop"),
+        Index("ix_shop_library_client_type", "client_id", "seller_type"),
+    )
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, default=lambda: new_id("sl"))
+    client_id: Mapped[str] = mapped_column(
+        ForeignKey("collector_clients.client_id"), nullable=False, index=True
+    )
+    shop_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    shop_name: Mapped[str] = mapped_column(String(256), default="")
+    shop_avatar: Mapped[str] = mapped_column(Text, default="")
+    region: Mapped[str] = mapped_column(String(16), default="")
+    seller_type: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    source: Mapped[str] = mapped_column(String(16), nullable=False, default="fastmoss")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, onupdate=utcnow
+    )
+
+
+class OpportunitySubmission(Base):
+    """商机提报台账：扩展每次提报的结果记录（按 client 隔离，幂等按 submission_id）。"""
+
+    __tablename__ = "opportunity_submissions"
+    __table_args__ = (
+        UniqueConstraint(
+            "client_id", "submission_id", name="uq_opportunity_submission_client_submission"
+        ),
+        Index("ix_opportunity_submissions_client", "client_id"),
+    )
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, default=lambda: new_id("os"))
+    client_id: Mapped[str] = mapped_column(
+        ForeignKey("collector_clients.client_id"), nullable=False, index=True
+    )
+    # 本地台账主键：`${opportunity_id}:${platform_item_id}:${shop_id}`
+    submission_id: Mapped[str] = mapped_column(String(256), nullable=False)
+    opportunity_id: Mapped[str] = mapped_column(String(128), default="")
+    platform_item_id: Mapped[str] = mapped_column(String(128), default="")
+    shop_id: Mapped[int] = mapped_column(BigInteger, default=0)
+    status: Mapped[str] = mapped_column(String(32), default="")
+    reason: Mapped[str] = mapped_column(Text, default="")
+    score: Mapped[float] = mapped_column(Float, default=0)
+    title: Mapped[str] = mapped_column(Text, default="")
+    # 扩展侧毫秒时间戳
+    happened_at: Mapped[int] = mapped_column(BigInteger, default=0)
+    dry_run: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class ShopSyncStateRecord(Base):
+    """店铺商品同步状态：最后同步时间、商品总数与状态分布（按 client + shop 隔离）。"""
+
+    __tablename__ = "shop_sync_states"
+    __table_args__ = (
+        UniqueConstraint("client_id", "shop_id", name="uq_shop_sync_state_client_shop"),
+        Index("ix_shop_sync_states_client", "client_id"),
+    )
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, default=lambda: new_id("ss"))
+    client_id: Mapped[str] = mapped_column(
+        ForeignKey("collector_clients.client_id"), nullable=False, index=True
+    )
+    shop_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    last_sync_at: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    total: Mapped[int] = mapped_column(Integer, default=0)
+    status_counts: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, onupdate=utcnow
+    )
+
+
+class ClientSetting(Base):
+    """客户端级业务配置/运行状态（key 区分 opportunity_config / opportunity_run_state）。"""
+
+    __tablename__ = "client_settings"
+    __table_args__ = (
+        UniqueConstraint("client_id", "setting_key", name="uq_client_setting_client_key"),
+    )
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, default=lambda: new_id("cs"))
+    client_id: Mapped[str] = mapped_column(
+        ForeignKey("collector_clients.client_id"), nullable=False, index=True
+    )
+    setting_key: Mapped[str] = mapped_column(String(64), nullable=False)
+    value: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, onupdate=utcnow
+    )
 
 
 class ProductSignal(Base):
@@ -372,7 +488,15 @@ class CandidateProduct(Base):
 
     __tablename__ = "candidate_products"
     __table_args__ = (
-        UniqueConstraint("client_id", "product_id", "queue_date", name="uq_candidate_client_product_date"),
+        # 同一商品可同时出现在榜单表与店铺表，唯一键必须带上 source
+        Index(
+            "uq_candidate_client_product_date_source",
+            "client_id",
+            "product_id",
+            "queue_date",
+            "source",
+            unique=True,
+        ),
         Index("ix_candidates_client_tier", "client_id", "tier"),
     )
 
@@ -386,6 +510,176 @@ class CandidateProduct(Base):
     tier: Mapped[str] = mapped_column(String(16), default="P1")
     hard_filter_json: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     score_json: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    # 类目驱动（v3）字段：来源三级类目路径、映射层级（3/3_fuzzy/2/1）与市场匹配明细
+    category_path: Mapped[str] = mapped_column(String(512), default="")
+    category_match_level: Mapped[str] = mapped_column(String(16), default="")
+    market_match_json: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    coarse_score: Mapped[float | None] = mapped_column(Float, nullable=True)
+    final_score: Mapped[float | None] = mapped_column(Float, nullable=True)
     # P0 不足每日下限时从硬指标全 PASS 的 P1 补入（未通过 is_emerging 的补位标记）
     backfilled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     entered_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class MarketSnapshot(Base):
+    """商机中心一次同步的快照：热词、高潜力商品、热销商品共用同一快照 ID。
+
+    商机中心数据更新快，不做服务端缓存；每次全流程都重新抓取并写入新快照。
+    """
+
+    __tablename__ = "market_snapshots"
+    __table_args__ = (
+        UniqueConstraint("client_id", "request_id", name="uq_market_snapshot_client_request"),
+        Index("ix_market_snapshots_client_captured", "client_id", "captured_at"),
+    )
+
+    snapshot_id: Mapped[str] = mapped_column(String(64), primary_key=True, default=lambda: new_id("mks"))
+    client_id: Mapped[str] = mapped_column(
+        ForeignKey("collector_clients.client_id"), nullable=False, index=True
+    )
+    region: Mapped[str] = mapped_column(String(16), nullable=False, default="MX")
+    source_url: Mapped[str] = mapped_column(Text, default="")
+    captured_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    status: Mapped[str] = mapped_column(String(16), default="COMPLETED")
+    is_complete: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    keyword_count: Mapped[int] = mapped_column(Integer, default=0)
+    hot_keyword_count: Mapped[int] = mapped_column(Integer, default=0)
+    undiscovered_keyword_count: Mapped[int] = mapped_column(Integer, default=0)
+    high_potential_count: Mapped[int] = mapped_column(Integer, default=0)
+    hot_product_count: Mapped[int] = mapped_column(Integer, default=0)
+    warnings_json: Mapped[list | None] = mapped_column(JSON, nullable=True)
+    # 扩展上报的幂等键；为空时允许重复创建（手工导入场景）
+    request_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+
+
+class MarketKeywordItem(Base):
+    """商机中心热门关键词条目（opportunity_type=201）。"""
+
+    __tablename__ = "market_keywords"
+    __table_args__ = (
+        UniqueConstraint("snapshot_id", "lead_id", name="uq_market_keyword_snapshot_lead"),
+        Index("ix_market_keywords_snapshot_kind", "snapshot_id", "list_kind"),
+    )
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, default=lambda: new_id("mkw"))
+    snapshot_id: Mapped[str] = mapped_column(
+        ForeignKey("market_snapshots.snapshot_id"), nullable=False, index=True
+    )
+    lead_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    keyword: Mapped[str] = mapped_column(Text, default="")
+    keyword_norm: Mapped[str] = mapped_column(String(256), default="", index=True)
+    list_kind: Mapped[str] = mapped_column(String(16), default="hot")
+    search_volume: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    search_volume_display: Mapped[str] = mapped_column(String(32), default="")
+    search_volume_ring_ratio: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    online_products: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    online_products_display: Mapped[str] = mapped_column(String(32), default="")
+    level1_cate_name: Mapped[str] = mapped_column(String(256), default="")
+    level2_cate_name: Mapped[str] = mapped_column(String(256), default="")
+    level3_cate_name: Mapped[str] = mapped_column(String(256), default="")
+    lead_source: Mapped[str] = mapped_column(String(64), default="")
+    is_new_product: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    rank_position: Mapped[int] = mapped_column(Integer, default=0)
+    heat_precision: Mapped[str] = mapped_column(String(16), default="exact")
+    raw_excerpt: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+
+
+class MarketHighPotentialItem(Base):
+    """商机中心高潜力商品条目（opportunity_type=3，按三级类目分组）。"""
+
+    __tablename__ = "market_high_potential_items"
+    __table_args__ = (
+        UniqueConstraint("snapshot_id", "lead_id", name="uq_market_high_potential_snapshot_lead"),
+        Index("ix_market_high_potential_snapshot_category", "snapshot_id", "category_key"),
+    )
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, default=lambda: new_id("mhp"))
+    snapshot_id: Mapped[str] = mapped_column(
+        ForeignKey("market_snapshots.snapshot_id"), nullable=False, index=True
+    )
+    lead_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    external_product_id: Mapped[str] = mapped_column(String(128), default="")
+    id_missing: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    title: Mapped[str] = mapped_column(Text, default="")
+    title_norm: Mapped[str] = mapped_column(String(256), default="", index=True)
+    image_url: Mapped[str] = mapped_column(Text, default="")
+    shop_name: Mapped[str] = mapped_column(String(256), default="")
+    price_low: Mapped[float | None] = mapped_column(Float, nullable=True)
+    price_high: Mapped[float | None] = mapped_column(Float, nullable=True)
+    display_price: Mapped[str] = mapped_column(String(64), default="")
+    l30d_sales_volume: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    l30d_sales_volume_display: Mapped[str] = mapped_column(String(32), default="")
+    search_volume: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    online_products: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    potential_score: Mapped[float | None] = mapped_column(Float, nullable=True)
+    gmv: Mapped[float | None] = mapped_column(Float, nullable=True)
+    level1_cate_name: Mapped[str] = mapped_column(String(256), default="")
+    level2_cate_name: Mapped[str] = mapped_column(String(256), default="")
+    level3_cate_name: Mapped[str] = mapped_column(String(256), default="")
+    # 分组键：优先三级类目归一化名，缺失时向上归到二级/一级
+    category_key: Mapped[str] = mapped_column(String(256), default="")
+    category_level: Mapped[int] = mapped_column(Integer, default=3)
+    rank_position: Mapped[int] = mapped_column(Integer, default=0)
+    raw_excerpt: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+
+
+class MarketHotProductItem(Base):
+    """商机中心热销商品卡片（opportunity_type=202），用于验证市场是否已在卖。"""
+
+    __tablename__ = "market_hot_product_items"
+    __table_args__ = (
+        UniqueConstraint("snapshot_id", "lead_id", name="uq_market_hot_product_snapshot_lead"),
+    )
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, default=lambda: new_id("mhot"))
+    snapshot_id: Mapped[str] = mapped_column(
+        ForeignKey("market_snapshots.snapshot_id"), nullable=False, index=True
+    )
+    lead_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    external_product_id: Mapped[str] = mapped_column(String(128), default="")
+    title: Mapped[str] = mapped_column(Text, default="")
+    title_norm: Mapped[str] = mapped_column(String(256), default="", index=True)
+    image_url: Mapped[str] = mapped_column(Text, default="")
+    shop_name: Mapped[str] = mapped_column(String(256), default="")
+    price: Mapped[float | None] = mapped_column(Float, nullable=True)
+    display_price: Mapped[str] = mapped_column(String(64), default="")
+    sales: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    sales_display: Mapped[str] = mapped_column(String(32), default="")
+    search_volume: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    online_products: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    level1_cate_name: Mapped[str] = mapped_column(String(256), default="")
+    level2_cate_name: Mapped[str] = mapped_column(String(256), default="")
+    level3_cate_name: Mapped[str] = mapped_column(String(256), default="")
+    keyword: Mapped[str] = mapped_column(Text, default="")
+    lead_source: Mapped[str] = mapped_column(String(64), default="")
+    rank_position: Mapped[int] = mapped_column(Integer, default=0)
+    raw_excerpt: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+
+
+class CategoryMapping(Base):
+    """TK 三级类目 → FastMoss 二级类目的映射与置信度。"""
+
+    __tablename__ = "category_mappings"
+    __table_args__ = (
+        UniqueConstraint(
+            "source", "region", "tk_category_key", name="uq_category_mapping_natural_key"
+        ),
+        Index("ix_category_mappings_region_status", "region", "status"),
+    )
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, default=lambda: new_id("cmap"))
+    source: Mapped[str] = mapped_column(String(32), default="tiktok")
+    region: Mapped[str] = mapped_column(String(16), nullable=False, default="MX")
+    # 归一化后的 TK 三级类目键；三级缺失时由二级/一级键替代
+    tk_category_key: Mapped[str] = mapped_column(String(384), nullable=False)
+    tk_l1_name: Mapped[str] = mapped_column(String(256), default="")
+    tk_l2_name: Mapped[str] = mapped_column(String(256), default="")
+    tk_l3_name: Mapped[str] = mapped_column(String(256), default="")
+    fastmoss_l1_cid: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    fastmoss_l2_cid: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # 3 / 3_fuzzy / 2 / 1 / unmatched
+    match_level: Mapped[str] = mapped_column(String(16), default="unmatched")
+    confidence: Mapped[float] = mapped_column(Float, default=0.0)
+    # auto / manual / unmatched
+    status: Mapped[str] = mapped_column(String(16), default="auto")
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)

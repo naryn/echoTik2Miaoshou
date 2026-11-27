@@ -3,6 +3,7 @@
  */
 import { describe, expect, it } from 'vitest';
 import {
+  extractShopId,
   hasUsableDetailSignal,
   normalizeDetailSignals,
   parseDetailTarget,
@@ -20,6 +21,41 @@ describe('parseDetailTarget', () => {
 
   it('非法输入抛错', () => {
     expect(() => parseDetailTarget('abc')).toThrow();
+  });
+});
+
+describe('extractShopId', () => {
+  it('从 base 响应读取 shop.seller_id', () => {
+    const shopId = extractShopId([
+      {
+        url: 'https://www.fastmoss.com/api/goods/v3/base?product_id=1738542257916184488',
+        fullBody: { code: 200, data: { shop: { seller_id: '8655917922747647912' } } },
+      },
+    ]);
+
+    expect(shopId).toBe('8655917922747647912');
+  });
+
+  it('兼容 product.seller_id 结构', () => {
+    const shopId = extractShopId([
+      {
+        url: 'https://www.fastmoss.com/api/goods/v3/baseInfo?product_id=1',
+        fullBody: { code: 200, data: { product: { seller_id: '7496098610930092618' } } },
+      },
+    ]);
+
+    expect(shopId).toBe('7496098610930092618');
+  });
+
+  it('没有店铺字段时返回 undefined', () => {
+    expect(
+      extractShopId([
+        {
+          url: 'https://www.fastmoss.com/api/goods/v3/base?product_id=1',
+          fullBody: { code: 200, data: { product: { title: '无店铺' } } },
+        },
+      ]),
+    ).toBeUndefined();
   });
 });
 

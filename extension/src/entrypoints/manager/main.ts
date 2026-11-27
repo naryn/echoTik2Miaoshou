@@ -8,6 +8,7 @@ import Dashboard from './pages/Dashboard.vue';
 import Selection from './pages/Selection.vue';
 import RankingCollector from './pages/RankingCollector.vue';
 import ShopCollector from './pages/ShopCollector.vue';
+import ShopList from './pages/ShopList.vue';
 import RankingHistory from './pages/RankingHistory.vue';
 import ProductList from './pages/ProductList.vue';
 import BatchTasks from './pages/BatchTasks.vue';
@@ -25,6 +26,7 @@ const router = createRouter({
     { path: '/selection', name: 'selection', component: Selection, meta: { title: '选品' } },
     { path: '/ranking', name: 'ranking', component: RankingCollector, meta: { title: '榜单采集' } },
     { path: '/shop', name: 'shop', component: ShopCollector, meta: { title: '店铺抓取' } },
+    { path: '/shops', name: 'shop-list', component: ShopList, meta: { title: '店铺库' } },
     { path: '/ranking-history', name: 'ranking-history', component: RankingHistory, meta: { title: '历史榜单' } },
     { path: '/products', name: 'products', component: ProductList, meta: { title: '商品列表' } },
     { path: '/pricing', name: 'pricing', component: Pricing, meta: { title: '定价' } },

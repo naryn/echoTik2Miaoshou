@@ -22,6 +22,9 @@ const FIELD_ALIASES = {
     'soldCount',
     'sold_count_show',
     'soldCountShow',
+    // 详情页「相似商品」接口用 sale_cnt / sale_cnt_show 表示销量
+    'sale_cnt',
+    'sale_cnt_show',
     'sales',
     'sale_cnt',
     'saleCnt',
@@ -223,6 +226,21 @@ function buildDetailUrl(id: string, region: string): string | undefined {
 }
 
 /**
+ * 读取 FastMoss 条目的跨境店标记（写死口径：is_cross_border=1 为跨境店）。
+ * 部分接口（如相似商品）不返回该字段时返回 undefined，交由店铺类型接口判断。
+ * @param item 原始条目
+ */
+export function readCrossBorderFlag(item: RawRankingItem): boolean | undefined {
+  const obj = asRecord(item) ?? {};
+  const raw = pick(obj, ['is_cross_border', 'isCrossBorder', 'cross_border', 'crossBorder']);
+  if (raw === undefined) return undefined;
+  const text = String(raw).trim().toLowerCase();
+  if (text === '1' || text === 'true') return true;
+  if (text === '0' || text === 'false') return false;
+  return undefined;
+}
+
+/**
  * 把 FastMoss 原始条目归一化为统一榜单条目
  * @param item 原始条目
  * @param region 回填站点
@@ -248,6 +266,11 @@ export function normalizeFastMossItem(
   // 选品模块需要的信号：增速 / 达人数 / 上架时间 / 达人销量拆分。
   // 这些字段进入 RankEntry.metrics_json，供服务端选品打分复用。
   const metrics: Record<string, unknown> = {};
+  // 类目驱动选品：保留 FastMoss 返回的三级类目名数组，服务端据此过滤 all_category_name[2]
+  const allCategoryName = pick(obj, ['all_category_name', 'allCategoryName']);
+  if (Array.isArray(allCategoryName) && allCategoryName.length) {
+    metrics.all_category_name = allCategoryName.map((name) => String(name));
+  }
   if (price) metrics.price = price.value;
   if (incRate) metrics.sold_count_inc_rate = incRate.value;
   if (authorCount) metrics.author_count = authorCount.value;
@@ -261,6 +284,9 @@ export function normalizeFastMossItem(
   // 上架时间是商品级属性，也写入 raw_excerpt（落到 product.raw_excerpt）
   const rawExcerpt: Record<string, unknown> = {};
   if (launchTime) rawExcerpt.launch_time = launchTime;
+  // 跨境标记写回原始片段，便于排查榜单是否混入本土店
+  const crossBorder = readCrossBorderFlag(obj);
+  if (crossBorder !== undefined) rawExcerpt.is_cross_border = crossBorder ? '1' : '0';
 
   return {
     external_product_id: id,

@@ -93,6 +93,12 @@ def create_snapshot(
         period_start=body.period_start,
         period_end=body.period_end,
         filter_json=body.filter_json,
+        date_type=body.date_type,
+        d_type=body.d_type,
+        l1_cid=body.l1_cid,
+        l2_cid=body.l2_cid,
+        category_level=body.category_level,
+        category_name=body.category_name,
     )
     data = schemas.snapshot_out(snapshot, db)
     data["created"] = created

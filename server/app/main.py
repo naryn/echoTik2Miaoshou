@@ -15,11 +15,14 @@ from app.api import (
     routes_admin,
     routes_auth,
     routes_batches,
+    routes_client_data,
     routes_clients,
     routes_images,
+    routes_market,
     routes_pricing,
     routes_rank,
     routes_selection,
+    routes_shop_library,
     routes_tasks,
 )
 from app.api.deps import error_body, ok, set_request_id
@@ -188,6 +191,9 @@ def create_app() -> FastAPI:
     app.include_router(routes_images.router)
     app.include_router(routes_pricing.router)
     app.include_router(routes_selection.router)
+    app.include_router(routes_shop_library.router)
+    app.include_router(routes_client_data.router)
+    app.include_router(routes_market.router)
     return app
 
 

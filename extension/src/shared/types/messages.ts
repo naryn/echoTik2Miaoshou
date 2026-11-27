@@ -9,12 +9,26 @@ import type {
   RankingPage,
   RuntimePublicState,
   RunnerCheckpoint,
+  BatchRunQueue,
   CategoryNode,
+  FastMossShopCacheEntry,
   ProductRankingEntry,
   ShopCollectProgress,
+  ShopSearchCategory,
+  ShopSearchItem,
+  ShopSearchLastSync,
   ShopSortKey,
 } from './domain';
 import type { RankingPreset } from './remote';
+import type {
+  LlmConfig,
+  OpportunityAnalysis,
+  OpportunityBrief,
+  ScoreResult,
+  ShopProduct,
+  ShopSyncState,
+  SubmissionLedgerRecord,
+} from './opportunity';
 import type {
   AdminBatchQuery,
   AdminClientList,
@@ -81,9 +95,38 @@ export interface MessageMap {
     req: { shop_url: string; sort: ShopSortKey };
     res: { started: true };
   };
+  /** 多店铺串行采集：按入参顺序逐家抓取，一家结束自动开始下一家 */
+  'shop.startBatchCollect': {
+    req: { shop_urls: string[]; sort: ShopSortKey };
+    res: { started: true; total: number };
+  };
   'shop.getProgress': { req: void; res: ShopCollectProgress };
+  /** 校验店铺类型并补充到「店铺库」（以 FastMoss 店铺详情接口为准） */
+  'shop.verifyShopInfo': {
+    req: { shop_url: string };
+    res: {
+      shop_id: string;
+      shop_name?: string;
+      seller_type: number;
+      cross_border: boolean;
+      /** 店铺库中已存在且已核实，未重复请求/写入 */
+      existing?: boolean;
+    };
+  };
   /** 取消进行中的店铺抓取（已抓数据保留并标 PARTIAL） */
   'shop.cancelCollect': { req: void; res: { cancelled: true } };
+  /** 读取指定站点的一级类目（用于类目商家同步，本地缓存 24 小时） */
+  'shopSearch.categories': {
+    req: { region: string };
+    res: { items: ShopSearchCategory[]; cached: boolean };
+  };
+  /** 同步指定类目/店铺类型/站点的商家列表（只读，不自动加入对标店铺） */
+  'shopSearch.sync': {
+    req: { region: string; seller_type: 1 | 2; l1_cid: string; pages: number };
+    res: { items: ShopSearchItem[]; total: number | null; warnings: string[] };
+  };
+  /** 读取最近一次类目商家同步结果（仅本地存储，不触发网络） */
+  'shopSearch.lastResult': { req: void; res: ShopSearchLastSync | null };
   'widget.openDashboard': { req: void; res: { opened: true } };
   'widget.locateWorkerTab': { req: void; res: { focused: boolean } };
 
@@ -161,6 +204,11 @@ export interface MessageMap {
   };
   /** 读取 FastMoss 榜单页 URL 中的筛选条件 */
   'fastmoss.readPageSelection': { req: void; res: Partial<RankingQuery> };
+  /** 设置 FastMoss 商家搜索页的卖家类型筛选项 */
+  'fastmoss.setShopSellerType': {
+    req: { label: '跨境店' | '本土店' | '不限' };
+    res: { applied: boolean; current: string; diagnostics?: string };
+  };
   /** FastMoss 登录态探测 */
   'fastmoss.checkLogin': { req: void; res: { logged_in: boolean; evidence: string } };
   /** FastMoss 滑块/人机验证探测；只报告状态，不尝试绕过验证。 */
@@ -177,6 +225,17 @@ export interface MessageMap {
   'fastmoss.runImageSearch': {
     req: { content_base64: string; mime: string; filename: string };
     res: { done: true };
+  };
+  // ---- 妙手 ERP 页面桥（background → erp.91miaoshou.com content script） ----
+  /** 在妙手「TikTok 采集箱」按商品标题搜索：打开/复用标签页，填入标题并点击搜索 */
+  'miaoshou.searchTitle': {
+    req: { title: string };
+    res: { tab_id: number; searched: boolean; reason?: MiaoshouCollectBoxFailReason };
+  };
+  /** background → 妙手 ERP content script：填入产品标题筛选并点击搜索 */
+  'miaoshou.fillCollectBoxSearch': {
+    req: { title: string };
+    res: { searched: boolean; reason?: MiaoshouCollectBoxFailReason };
   };
   // ---- 选品模块（模块一）----
   /** 采集当前 FastMoss 详情页的深度验证信号并上报（返回是否可用） */
@@ -206,11 +265,33 @@ export interface MessageMap {
       shop_name?: string;
       shop_type?: 'BENCHMARK' | 'TARGET';
       region?: string;
+      seller_type?: 1 | 2;
     };
     res: SelectionWatchlistShop;
   };
   /** 删除对标/目标店铺 */
   'selection.deleteWatchlistShop': { req: { shop_id: string }; res: { deleted: string } };
+  /** 店铺库列表（服务端持久化；失败时调用方降级本地缓存） */
+  'shop.libraryList': {
+    req: { keyword?: string; seller_type?: number; region?: string; limit?: number; offset?: number } | void;
+    res: { items: FastMossShopCacheEntry[]; total: number };
+  };
+  /** 批量 upsert 店铺库（按 client_id + shop_id 幂等） */
+  'shop.libraryUpsertBatch': {
+    req: { items: ShopLibraryUpsertItem[] };
+    res: { upserted: number };
+  };
+  /** 删除店铺库条目 */
+  'shop.libraryDelete': { req: { shop_id: string }; res: { deleted: string } };
+  /** 商品→店铺类型映射（用于预热本地商品缓存） */
+  'shop.productShopMap': {
+    req: { region?: string; limit?: number } | void;
+    res: { items: ProductShopMapItem[] };
+  };
+  /** 把本地业务数据（商机配置/运行状态/店铺同步状态/提报台账）推送到服务端 */
+  'business.push': { req: void; res: { pushed: number } };
+  /** 从服务端恢复业务数据到本地（离线时保留本地） */
+  'business.restore': { req: void; res: { restored: string[] } };
   /** 待深度验证的候选商品（近 N 小时无信号） */
   'selection.deepVerifyTasks': {
     req: { limit?: number; stale_hours?: number } | void;
@@ -221,6 +302,11 @@ export interface MessageMap {
     req: { include_ranking?: boolean; verify_limit?: number; ranking_limit?: number } | void;
     res: SelectionPipelineState;
   };
+  // ---- 商机中心（紫鸟 CDP，扩展侧执行）----
+  /** 连接测试：探测紫鸟调试端口与商机中心页签登录态（不经过服务端） */
+  'market.cdpTest': { req: { endpoint?: string } | void; res: MarketCdpTestResult };
+  /** 同步商机中心：抓取热词 + 高潜力商品 + 热销商品并生成快照 */
+  'market.sync': { req: { region?: string; max_pages?: number } | void; res: MarketSyncReport };
   /** 全流程进度（UI 轮询） */
   'selection.pipelineProgress': { req: void; res: SelectionPipelineState };
   /** 取消全流程 */
@@ -300,6 +386,14 @@ export interface MessageMap {
     req: { batch_id: string; status?: string; page?: number; per_page?: number };
     res: Paginated<TaskItem>;
   };
+  /** 勾选多个批次依次执行：创建队列并启动第一个，完成后自动开始下一个 */
+  'batch.runQueue': { req: { batch_ids: string[] }; res: BatchRunQueue };
+  /** 读取批次队列状态（null 表示无队列记录） */
+  'batch.runQueueStatus': { req: void; res: BatchRunQueue | null };
+  /** 取消队列中尚未开始的批次，当前批次继续执行 */
+  'batch.cancelRunQueue': { req: void; res: BatchRunQueue | null };
+  /** 清除已结束队列的展示记录 */
+  'batch.dismissRunQueue': { req: void; res: { cleared: true } };
   /** 采集尝试日志筛选分页 */
   'attempt.list': {
     req: {
@@ -352,6 +446,47 @@ export interface MessageMap {
     };
   };
 
+  // ---- 妙手商机提报：content script → background ----
+  /** 整店替换本地商品库（本次未返回的旧商品标记 deleted） */
+  'shopProducts.replace': {
+    req: { shopId: number; site: string; items: ShopProduct[] };
+    res: { total: number; onsale: number; deleted: number };
+  };
+  /** 读取店铺商品（默认仅 onsale） */
+  'shopProducts.list': {
+    req: { shopId: number; includeDeleted?: boolean };
+    res: { items: ShopProduct[] };
+  };
+  'shopProducts.stats': {
+    req: { shopId: number };
+    res: { total: number; onsale: number; deleted: number; synced_at: number | null };
+  };
+  'shopProducts.syncState': { req: { shopId: number }; res: ShopSyncState | null };
+  /** 商机聚类 + 方向优先级（background 内调 bge-m3，零向量方差时自动降权） */
+  'opportunity.analyze': {
+    req: { rows: OpportunityBrief[] };
+    res: OpportunityAnalysis;
+  };
+  /** 候选打分：向量召回 → 分批 LLM → 确定性校验 → 二段复核 → 取 topN */
+  'opportunity.matchCandidates': {
+    req: { opportunity: OpportunityBrief; candidates: { id: string; title: string }[]; minScore: number; pick: number };
+    res: ScoreResult;
+  };
+  /** LLM 连接测试（Ollama /api/tags） */
+  'opportunity.llmTest': {
+    req: { config?: Partial<LlmConfig> } | void;
+    res: { connected: boolean; model: string; ms: number; error?: string };
+  };
+  /** 追加提报台账 */
+  'opportunity.saveSubmissions': {
+    req: { records: SubmissionLedgerRecord[] };
+    res: { saved: number };
+  };
+  /** 读取本地台账中已提交过的 (商机, 商品) 组合 */
+  'opportunity.submittedPairs': {
+    req: { withinHours?: number } | void;
+    res: { pairs: string[] };
+  };
   // ---- 调试日志（跨上下文环形缓冲） ----
   'debug.readLogs': { req: { limit?: number }; res: { items: DebugLogEntry[] } };
   'debug.clearLogs': { req: void; res: { ok: true } };
@@ -412,6 +547,14 @@ export interface MessageMap {
   // ---- background → 所有订阅方广播（widget/sidepanel 只读） ----
   'runtime.state.push': { req: RuntimePublicState; res: void };
 }
+
+/** 妙手采集箱标题搜索失败原因（DOM 自动化无法完成时返回，供 UI 给出对应指引） */
+export type MiaoshouCollectBoxFailReason =
+  | 'NOT_LOGGED_IN'
+  | 'INPUT_NOT_FOUND'
+  | 'TITLE_MODE_NOT_FOUND'
+  | 'TITLE_MODE_NOT_SWITCHED'
+  | 'SEARCH_BUTTON_NOT_FOUND';
 
 /** 允许 content script 发起的 EchoTik 接口路径白名单前缀（MAIN world 桥共用） */
 export const ECHOTIK_ALLOWED_PATHS = [
@@ -510,6 +653,27 @@ export interface SelectionCandidate {
   };
 }
 
+/** 店铺库单条写入（扩展本地缓存 → 服务端） */
+export interface ShopLibraryUpsertItem {
+  shop_id: string;
+  shop_name?: string;
+  shop_avatar?: string;
+  region?: string;
+  /** FastMoss 口径：0 未知 / 1 全托管 / 2 本土 / 3 跨境 */
+  seller_type?: number;
+  /** fastmoss=已按店铺详情核实；watchlist=对标店铺列表推断值 */
+  source?: 'fastmoss' | 'watchlist';
+}
+
+/** 商品→店铺类型映射（服务端 products 表提取，用于预热本地商品缓存） */
+export interface ProductShopMapItem {
+  product_id: string;
+  shop_id: string;
+  shop_name?: string;
+  region?: string;
+  seller_type: number;
+}
+
 /** 对标/目标店铺（服务端 watchlist_shop_out + 已采集商品数） */
 export interface SelectionWatchlistShop {
   shop_id: string;
@@ -518,6 +682,8 @@ export interface SelectionWatchlistShop {
   fastmoss_shop_id: string;
   shop_name: string;
   region: string;
+  /** 店铺类型：1 本土店，2 跨境店 */
+  seller_type: 1 | 2;
   created_at: string;
   product_count?: number;
 }
@@ -533,6 +699,37 @@ export interface SelectionDeepVerifyTask {
   detail_url: string;
   best_rank: number | null;
   last_seen_at: string | null;
+}
+
+/** 商机中心 CDP 连接测试结果 */
+export interface MarketCdpTestResult {
+  ok: boolean;
+  /** 紫鸟浏览器版本（/json/version 返回） */
+  browser: string;
+  /** 商机中心页签 URL */
+  target_url: string;
+  /** 页面登录态：null 表示无法判断 */
+  logged_in: boolean | null;
+  /** 实际探测的调试地址 */
+  endpoint: string;
+  /** 失败原因（ok=false 时给出可读说明） */
+  reason?: string;
+}
+
+/** 商机中心同步结果（服务端快照元数据） */
+export interface MarketSyncReport {
+  snapshot_id: string;
+  region: string;
+  captured_at: string;
+  is_complete: boolean;
+  warnings: string[];
+  keyword_count: number;
+  hot_keyword_count: number;
+  undiscovered_keyword_count: number;
+  high_potential_count: number;
+  hot_product_count: number;
+  /** request_id 重复上报时为 false */
+  created: boolean;
 }
 
 /** 选品全流程进度 */

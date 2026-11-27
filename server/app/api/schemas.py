@@ -16,11 +16,19 @@ from app.models import (
     CollectionBatch,
     CollectionTask,
     CollectorClient,
+    ClientSetting,
+    MarketHighPotentialItem,
+    MarketHotProductItem,
+    MarketKeywordItem,
+    MarketSnapshot,
+    OpportunitySubmission,
     Product,
     ProductSignal,
     RankEntry,
     RankingPreset,
     RankSnapshot,
+    ShopLibrary,
+    ShopSyncStateRecord,
     TaskEvent,
     WatchlistShop,
 )
@@ -91,6 +99,13 @@ class SnapshotCreateRequest(BaseModel):
     period_start: str | None = None
     period_end: str | None = None
     filter_json: dict | None = None
+    # 类目驱动采集口径：FastMoss 二级 cid + 三级名称过滤
+    date_type: int = -1
+    d_type: int = 28
+    l1_cid: str | None = Field(default=None, max_length=64)
+    l2_cid: str | None = Field(default=None, max_length=64)
+    category_level: int | None = Field(default=None, ge=1, le=3)
+    category_name: str = Field(default="", max_length=256)
 
 
 class RankingPresetUpsertRequest(BaseModel):
@@ -249,6 +264,66 @@ class WatchlistShopCreateRequest(BaseModel):
     shop_name: str = Field(default="", max_length=256)
     shop_type: str = Field(default="BENCHMARK", pattern="^(BENCHMARK|TARGET)$")
     region: str = Field(default="", max_length=16)
+    seller_type: int = Field(default=2, ge=1, le=2)
+
+
+class ShopLibraryItemIn(BaseModel):
+    """店铺库单条写入（扩展本地缓存同步到服务端）。"""
+
+    shop_id: str = Field(min_length=1, max_length=128)
+    shop_name: str = Field(default="", max_length=256)
+    shop_avatar: str = Field(default="", max_length=1024)
+    region: str = Field(default="", max_length=16)
+    seller_type: int = Field(default=0, ge=0, le=3)
+    source: str = Field(default="fastmoss", pattern="^(fastmoss|watchlist)$")
+
+
+class ShopLibraryBatchRequest(BaseModel):
+    """店铺库批量 upsert 请求（单批上限 500 条）。"""
+
+    items: list[ShopLibraryItemIn] = Field(default_factory=list, max_length=500)
+
+
+class OpportunitySubmissionIn(BaseModel):
+    """商机提报台账单条写入。"""
+
+    submission_id: str = Field(min_length=1, max_length=256)
+    opportunity_id: str = Field(default="", max_length=128)
+    platform_item_id: str = Field(default="", max_length=128)
+    shop_id: int = 0
+    status: str = Field(default="", max_length=32)
+    reason: str = ""
+    score: float = 0
+    title: str = ""
+    at: int = 0
+    dry_run: bool = False
+
+
+class OpportunitySubmissionBatchRequest(BaseModel):
+    """提报台账批量 upsert（单批上限 500 条）。"""
+
+    items: list[OpportunitySubmissionIn] = Field(default_factory=list, max_length=500)
+
+
+class ShopSyncStateIn(BaseModel):
+    """店铺商品同步状态写入。"""
+
+    shop_id: str = Field(min_length=1, max_length=64)
+    last_sync_at: int | None = None
+    total: int = 0
+    status_counts: dict[str, int] = Field(default_factory=dict)
+
+
+class ShopSyncStateBatchRequest(BaseModel):
+    """店铺同步状态批量 upsert（单批上限 1000 条）。"""
+
+    items: list[ShopSyncStateIn] = Field(default_factory=list, max_length=1000)
+
+
+class ClientSettingPutRequest(BaseModel):
+    """客户端业务配置/运行状态写入（JSON 值，null 表示清空）。"""
+
+    value: dict | None = None
 
 
 class SignalUpsertRequest(BaseModel):
@@ -274,6 +349,155 @@ class QueueGenerateRequest(BaseModel):
 
     queue_date: str | None = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
     p0_limit: int | None = Field(default=None, ge=1, le=100)
+
+
+# ---------- 商机中心（热词 / 高潜力商品 / 热销商品） ----------
+
+
+class MarketKeywordItemIn(BaseModel):
+    """商机中心热词条目上报（opportunity_type=201）。"""
+
+    lead_id: str = Field(min_length=1, max_length=128)
+    keyword: str = Field(default="", max_length=512)
+    list_kind: str = Field(default="hot", pattern="^(hot|undiscovered)$")
+    search_volume: int | float | str | None = None
+    search_volume_display: str = Field(default="", max_length=32)
+    search_volume_ring_ratio: str | None = Field(default=None, max_length=32)
+    online_products: int | float | str | None = None
+    online_products_display: str = Field(default="", max_length=32)
+    level1_cate_name: str = Field(default="", max_length=256)
+    level2_cate_name: str = Field(default="", max_length=256)
+    level3_cate_name: str = Field(default="", max_length=256)
+    lead_source: str = Field(default="", max_length=64)
+    is_new_product: bool = False
+    rank_position: int | None = Field(default=None, ge=0)
+    heat_precision: str = Field(default="exact", max_length=16)
+    raw_excerpt: dict | None = None
+
+
+class MarketHighPotentialItemIn(BaseModel):
+    """商机中心高潜力商品条目上报（opportunity_type=3）。"""
+
+    lead_id: str = Field(min_length=1, max_length=128)
+    external_product_id: str | None = Field(default=None, max_length=128)
+    title: str = Field(default="", max_length=1024)
+    image_url: str = Field(default="", max_length=4096)
+    shop_name: str = Field(default="", max_length=256)
+    price_low: float | str | None = None
+    price_high: float | str | None = None
+    display_price: str = Field(default="", max_length=64)
+    l30d_sales_volume: int | float | str | None = None
+    l30d_sales_volume_display: str = Field(default="", max_length=32)
+    search_volume: int | float | str | None = None
+    online_products: int | float | str | None = None
+    potential_score: float | str | None = None
+    gmv: float | str | None = None
+    level1_cate_name: str = Field(default="", max_length=256)
+    level2_cate_name: str = Field(default="", max_length=256)
+    level3_cate_name: str = Field(default="", max_length=256)
+    rank_position: int | None = Field(default=None, ge=0)
+    raw_excerpt: dict | None = None
+
+
+class MarketHotProductItemIn(BaseModel):
+    """商机中心热销商品卡片上报（opportunity_type=202）。"""
+
+    lead_id: str = Field(min_length=1, max_length=128)
+    external_product_id: str | None = Field(default=None, max_length=128)
+    title: str = Field(default="", max_length=1024)
+    image_url: str = Field(default="", max_length=4096)
+    shop_name: str = Field(default="", max_length=256)
+    price: float | str | None = None
+    display_price: str = Field(default="", max_length=64)
+    sales: int | float | str | None = None
+    sales_display: str = Field(default="", max_length=32)
+    search_volume: int | float | str | None = None
+    online_products: int | float | str | None = None
+    level1_cate_name: str = Field(default="", max_length=256)
+    level2_cate_name: str = Field(default="", max_length=256)
+    level3_cate_name: str = Field(default="", max_length=256)
+    keyword: str = Field(default="", max_length=512)
+    lead_source: str = Field(default="", max_length=64)
+    rank_position: int | None = Field(default=None, ge=0)
+    raw_excerpt: dict | None = None
+
+
+class MarketSnapshotCreateRequest(BaseModel):
+    """商机中心一次同步上报：热词 + 高潜力商品 + 热销商品共用一份快照。"""
+
+    request_id: str | None = Field(default=None, max_length=64)
+    region: str = Field(default="MX", min_length=1, max_length=16)
+    source_url: str = Field(default="", max_length=4096)
+    captured_at: datetime | None = None
+    is_complete: bool = True
+    warnings: list[str] = Field(default_factory=list)
+    keywords: list[MarketKeywordItemIn] = Field(default_factory=list)
+    high_potential: list[MarketHighPotentialItemIn] = Field(default_factory=list)
+    hot_products: list[MarketHotProductItemIn] = Field(default_factory=list)
+
+
+# ---------- 类目映射 / 榜单选品 v3 ----------
+
+
+class FastMossCategoryItemIn(BaseModel):
+    """FastMoss 类目树条目（接口只有一级/二级 c_code）。"""
+
+    c_code: str = Field(min_length=1, max_length=64)
+    c_name: str = Field(min_length=1, max_length=256)
+    parent_cid: str | None = Field(default=None, max_length=64)
+    level: int | None = Field(default=None, ge=1, le=3)
+
+
+class FastMossCategorySyncRequest(BaseModel):
+    """同步某站点 FastMoss 类目树。"""
+
+    region: str = Field(default="MX", min_length=1, max_length=16)
+    categories: list[FastMossCategoryItemIn] = Field(max_length=1000)
+
+
+class TkCategoryGroupIn(BaseModel):
+    """TK 三级类目分组（用于映射与采集计划）。"""
+
+    level1_cate_name: str = Field(default="", max_length=256)
+    level2_cate_name: str = Field(default="", max_length=256)
+    level3_cate_name: str = Field(default="", max_length=256)
+
+
+class CategoryMappingBuildRequest(BaseModel):
+    """批量生成 TK → FastMoss 映射；不传 groups 时从最新商机中心快照推导。"""
+
+    region: str = Field(default="MX", min_length=1, max_length=16)
+    top_n: int = Field(default=15, ge=1, le=50)
+    groups: list[TkCategoryGroupIn] | None = None
+
+
+class CategoryManualMappingRequest(BaseModel):
+    """人工指定映射（优先级高于自动匹配）。"""
+
+    region: str = Field(default="MX", min_length=1, max_length=16)
+    level1_cate_name: str = Field(default="", max_length=256)
+    level2_cate_name: str = Field(default="", max_length=256)
+    level3_cate_name: str = Field(default="", max_length=256)
+    fastmoss_l1_cid: str | None = Field(default=None, max_length=64)
+    fastmoss_l2_cid: str | None = Field(default=None, max_length=64)
+
+
+class RankCategoryPlanRequest(BaseModel):
+    """榜单类目采集计划请求。"""
+
+    region: str = Field(default="MX", min_length=1, max_length=16)
+    top_n: int = Field(default=15, ge=1, le=50)
+
+
+class RankQueueGenerateRequest(BaseModel):
+    """榜单选品表生成请求（v3）。"""
+
+    queue_date: str | None = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
+    region: str = Field(default="MX", min_length=1, max_length=16)
+    top_n: int = Field(default=15, ge=1, le=50)
+    p0_limit: int = Field(default=15, ge=1, le=50)
+    p0_min: int = Field(default=5, ge=0, le=50)
+    force: bool = False
 
 
 # ---------- 序列化 ----------
@@ -305,6 +529,7 @@ def product_out(p: Product) -> dict:
         "title": p.title,
         "shop_id": p.shop_id,
         "shop_name": p.shop_name,
+        "seller_type": p.seller_type,
         "image_url": p.image_url,
         "detail_url": p.detail_url,
         "first_seen_at": dt(p.first_seen_at),
@@ -372,6 +597,11 @@ def snapshot_out(s: RankSnapshot, db: Session | None = None) -> dict:
         "ranking_type": s.ranking_type,
         "ranking_variant": s.ranking_variant,
         "category_id": s.category_id,
+        "date_type": s.date_type,
+        "d_type": s.d_type,
+        "l1_cid": s.l1_cid,
+        "l2_cid": s.l2_cid,
+        "category_level": s.category_level,
         "period_start": s.period_start,
         "period_end": s.period_end,
         "capture_started_at": dt(s.capture_started_at),
@@ -382,13 +612,15 @@ def snapshot_out(s: RankSnapshot, db: Session | None = None) -> dict:
         "request_id": s.request_id,
     }
     if db is not None:
-        # 依次尝试：分类表 → 插件写入的筛选标签 → 快照明细里的一级类目名。
-        # categories 表当前不一定有数据（没有同步入口），后两级是实际生效的来源。
+        # 依次尝试：快照显式类目名 → 分类表 → 插件写入的筛选标签 → 快照明细里的一级类目名。
         data["category_name"] = (
-            _resolve_top_category_name(db, s.source_platform, s.region, s.category_id)
+            s.category_name
+            or _resolve_top_category_name(db, s.source_platform, s.region, s.category_id)
             or _category_name_from_filters(s)
             or _category_name_from_entries(db, s)
         )
+    else:
+        data["category_name"] = s.category_name or None
     return data
 
 
@@ -514,7 +746,65 @@ def watchlist_shop_out(s: WatchlistShop) -> dict:
         "fastmoss_shop_id": s.fastmoss_shop_id,
         "shop_name": s.shop_name,
         "region": s.region,
+        "seller_type": s.seller_type,
         "created_at": dt(s.created_at),
+    }
+
+
+def opportunity_submission_out(s: OpportunitySubmission) -> dict:
+    """序列化提报台账记录。"""
+    return {
+        "submission_id": s.submission_id,
+        "opportunity_id": s.opportunity_id,
+        "platform_item_id": s.platform_item_id,
+        "shop_id": s.shop_id,
+        "status": s.status,
+        "reason": s.reason,
+        "score": s.score,
+        "title": s.title,
+        "at": s.happened_at,
+        "dry_run": s.dry_run,
+    }
+
+
+def shop_sync_state_out(s: ShopSyncStateRecord) -> dict:
+    """序列化店铺同步状态。"""
+    return {
+        "shop_id": s.shop_id,
+        "last_sync_at": s.last_sync_at,
+        "total": s.total,
+        "status_counts": s.status_counts or {},
+    }
+
+
+def client_setting_out(s: ClientSetting) -> dict:
+    """序列化客户端业务配置。"""
+    return {"key": s.setting_key, "value": s.value, "updated_at": dt(s.updated_at)}
+
+
+def shop_library_out(s: ShopLibrary) -> dict:
+    """序列化店铺库条目。"""
+    return {
+        "shop_id": s.shop_id,
+        "client_id": s.client_id,
+        "shop_name": s.shop_name or "",
+        "shop_avatar": s.shop_avatar or "",
+        "region": s.region or "",
+        "seller_type": s.seller_type,
+        "source": s.source,
+        "created_at": dt(s.created_at),
+        "updated_at": dt(s.updated_at),
+    }
+
+
+def product_shop_map_out(p: Product) -> dict:
+    """序列化商品→店铺类型映射（供扩展预热商品店铺缓存）。"""
+    return {
+        "product_id": p.external_product_id,
+        "shop_id": p.shop_id,
+        "shop_name": p.shop_name or "",
+        "region": p.region,
+        "seller_type": p.seller_type,
     }
 
 
@@ -547,9 +837,135 @@ def candidate_out(c: CandidateProduct, product: Product | None = None) -> dict:
         "tier": c.tier,
         "hard_filter": c.hard_filter_json,
         "score": c.score_json,
+        "category_path": c.category_path,
+        "category_match_level": c.category_match_level,
+        "market_match": c.market_match_json,
+        "coarse_score": c.coarse_score,
+        "final_score": c.final_score,
         "backfilled": bool(c.backfilled),
         "entered_at": dt(c.entered_at),
     }
     if product is not None:
         data["product"] = product_out(product)
     return data
+
+
+# ---------- 商机中心序列化 ----------
+
+
+def market_snapshot_out(s: MarketSnapshot) -> dict:
+    """序列化商机中心快照元数据。"""
+    return {
+        "snapshot_id": s.snapshot_id,
+        "client_id": s.client_id,
+        "region": s.region,
+        "source_url": s.source_url,
+        "captured_at": dt(s.captured_at),
+        "status": s.status,
+        "is_complete": bool(s.is_complete),
+        "keyword_count": s.keyword_count,
+        "hot_keyword_count": s.hot_keyword_count,
+        "undiscovered_keyword_count": s.undiscovered_keyword_count,
+        "high_potential_count": s.high_potential_count,
+        "hot_product_count": s.hot_product_count,
+        "warnings": s.warnings_json or [],
+        "request_id": s.request_id,
+    }
+
+
+def market_keyword_out(item: MarketKeywordItem) -> dict:
+    """序列化商机中心热词条目。"""
+    return {
+        "id": item.id,
+        "snapshot_id": item.snapshot_id,
+        "lead_id": item.lead_id,
+        "keyword": item.keyword,
+        "keyword_norm": item.keyword_norm,
+        "list_kind": item.list_kind,
+        "search_volume": item.search_volume,
+        "search_volume_display": item.search_volume_display,
+        "search_volume_ring_ratio": item.search_volume_ring_ratio,
+        "online_products": item.online_products,
+        "online_products_display": item.online_products_display,
+        "level1_cate_name": item.level1_cate_name,
+        "level2_cate_name": item.level2_cate_name,
+        "level3_cate_name": item.level3_cate_name,
+        "lead_source": item.lead_source,
+        "is_new_product": bool(item.is_new_product),
+        "rank_position": item.rank_position,
+        "heat_precision": item.heat_precision,
+    }
+
+
+def market_high_potential_out(item: MarketHighPotentialItem) -> dict:
+    """序列化商机中心高潜力商品条目。"""
+    return {
+        "id": item.id,
+        "snapshot_id": item.snapshot_id,
+        "lead_id": item.lead_id,
+        "external_product_id": item.external_product_id,
+        "id_missing": bool(item.id_missing),
+        "title": item.title,
+        "title_norm": item.title_norm,
+        "image_url": item.image_url,
+        "shop_name": item.shop_name,
+        "price_low": item.price_low,
+        "price_high": item.price_high,
+        "display_price": item.display_price,
+        "l30d_sales_volume": item.l30d_sales_volume,
+        "l30d_sales_volume_display": item.l30d_sales_volume_display,
+        "search_volume": item.search_volume,
+        "online_products": item.online_products,
+        "potential_score": item.potential_score,
+        "gmv": item.gmv,
+        "level1_cate_name": item.level1_cate_name,
+        "level2_cate_name": item.level2_cate_name,
+        "level3_cate_name": item.level3_cate_name,
+        "category_key": item.category_key,
+        "category_level": item.category_level,
+        "rank_position": item.rank_position,
+    }
+
+
+def market_hot_product_out(item: MarketHotProductItem) -> dict:
+    """序列化商机中心热销商品卡片。"""
+    return {
+        "id": item.id,
+        "snapshot_id": item.snapshot_id,
+        "lead_id": item.lead_id,
+        "external_product_id": item.external_product_id,
+        "title": item.title,
+        "title_norm": item.title_norm,
+        "image_url": item.image_url,
+        "shop_name": item.shop_name,
+        "price": item.price,
+        "display_price": item.display_price,
+        "sales": item.sales,
+        "sales_display": item.sales_display,
+        "search_volume": item.search_volume,
+        "online_products": item.online_products,
+        "level1_cate_name": item.level1_cate_name,
+        "level2_cate_name": item.level2_cate_name,
+        "level3_cate_name": item.level3_cate_name,
+        "keyword": item.keyword,
+        "lead_source": item.lead_source,
+        "rank_position": item.rank_position,
+    }
+
+
+def category_mapping_out(mapping) -> dict:
+    """序列化 TK → FastMoss 类目映射。"""
+    return {
+        "id": mapping.id,
+        "region": mapping.region,
+        "tk_category_key": mapping.tk_category_key,
+        "tk_l1_name": mapping.tk_l1_name,
+        "tk_l2_name": mapping.tk_l2_name,
+        "tk_l3_name": mapping.tk_l3_name,
+        "fastmoss_l1_cid": mapping.fastmoss_l1_cid,
+        "fastmoss_l2_cid": mapping.fastmoss_l2_cid,
+        "match_level": mapping.match_level,
+        "confidence": mapping.confidence,
+        "status": mapping.status,
+        "updated_at": dt(mapping.updated_at),
+    }

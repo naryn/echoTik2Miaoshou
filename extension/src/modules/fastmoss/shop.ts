@@ -51,6 +51,22 @@ export function parseShopTarget(input: string): ShopTarget {
 }
 
 /**
+ * 批量采集入参规范化：保留勾选顺序，按店铺 ID 去重
+ * @param inputs 店铺链接或纯店铺 ID 列表
+ */
+export function normalizeShopTargets(inputs: string[]): ShopTarget[] {
+  const seen = new Set<string>();
+  const targets: ShopTarget[] = [];
+  for (const input of inputs) {
+    const target = parseShopTarget(input);
+    if (seen.has(target.shopId)) continue;
+    seen.add(target.shopId);
+    targets.push(target);
+  }
+  return targets;
+}
+
+/**
  * 取排序维度对应的接口 order 参数
  * @param sort 排序维度
  */

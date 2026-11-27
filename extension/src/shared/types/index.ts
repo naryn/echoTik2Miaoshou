@@ -3,4 +3,5 @@
  */
 export * from './domain';
 export * from './messages';
+export * from './opportunity';
 export * from './remote';

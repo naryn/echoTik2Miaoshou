@@ -267,10 +267,12 @@ def test_watchlist_shop_crud_and_isolation(client):
         headers=ctx_a["headers"],
     )
     assert created.status_code == 200, created.text
+    assert created.json()["data"]["seller_type"] == 2
     shop_id = created.json()["data"]["shop_id"]
 
     listed = client.get("/v1/watchlist-shops", headers=ctx_a["headers"]).json()["data"]["items"]
     assert len(listed) == 1 and listed[0]["fastmoss_shop_id"] == "shop-1"
+    assert listed[0]["seller_type"] == 2
 
     # 账号隔离：B 看不到 A 的店铺，也不能删除
     assert client.get("/v1/watchlist-shops", headers=ctx_b["headers"]).json()["data"]["items"] == []

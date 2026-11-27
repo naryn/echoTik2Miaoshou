@@ -9,8 +9,8 @@ from sqlalchemy.orm import Session
 from app.api import schemas
 from app.api.deps import Identity, ok, require_client, require_identity
 from app.db import get_db
-from app.models import CollectorClient, Product, WatchlistShop
-from app.services import selection_service
+from app.models import Category, CollectorClient, Product, WatchlistShop
+from app.services import category_service, rank_selection_service, selection_service
 from app.services.errors import forbidden, not_found
 
 router = APIRouter(prefix="/v1", tags=["selection"])
@@ -65,6 +65,10 @@ def create_watchlist_shop(
         .first()
     )
     if existing is not None:
+        if existing.seller_type != body.seller_type:
+            existing.seller_type = body.seller_type
+            db.commit()
+            db.refresh(existing)
         return ok(schemas.watchlist_shop_out(existing))
 
     shop = WatchlistShop(
@@ -73,6 +77,7 @@ def create_watchlist_shop(
         fastmoss_shop_id=body.fastmoss_shop_id,
         shop_name=body.shop_name,
         region=body.region,
+        seller_type=body.seller_type,
     )
     db.add(shop)
     db.commit()
@@ -164,6 +169,36 @@ def list_deep_verify_tasks(
 # ---------- 每日队列 ----------
 
 
+@router.get("/selection/rank/detail-targets")
+def list_rank_detail_targets(
+    region: str = Query(default="MX"),
+    limit: int = Query(default=30, ge=1, le=50),
+    client: CollectorClient = Depends(require_client),
+    db: Session = Depends(get_db),
+):
+    """两段式生成第一阶段：返回按粗评分排序的榜单候选 top K，供插件补详情。"""
+    rows = rank_selection_service.rank_detail_targets(
+        db, client.client_id, region=region, limit=limit
+    )
+    return ok(
+        {
+            "items": [
+                {
+                    "product_id": row["product"].id,
+                    "external_product_id": row["product"].external_product_id,
+                    "region": row["product"].region,
+                    "title": row["product"].title,
+                    "shop_name": row["product"].shop_name,
+                    "image_url": row["product"].image_url,
+                    "detail_url": row["product"].detail_url,
+                    "coarse_score": row["coarse_score"],
+                }
+                for row in rows
+            ]
+        }
+    )
+
+
 @router.post("/selection/queue/generate")
 def generate_queue(
     body: schemas.QueueGenerateRequest,
@@ -189,18 +224,22 @@ def generate_queue(
 def list_queue(
     queue_date: str | None = Query(default=None),
     tier: str | None = Query(default=None),
+    table: str | None = Query(default=None, pattern="^(rank|shop)$"),
     client_id: str | None = Query(default=None),
     identity: Identity = Depends(require_identity),
     db: Session = Depends(get_db),
 ):
-    """查询当日/指定档位的队列；管理员可传 client_id 查看其他账号队列。"""
+    """查询当日/指定档位的队列；管理员可传 client_id 查看其他账号队列。
+
+    table=rank 只看榜单表，table=shop 只看对标店铺表，不传返回全部。
+    """
     target_client_id = identity.client.client_id
     if client_id is not None:
         if identity.role != "ADMIN":
             raise forbidden("仅管理员可查看其他账号的队列")
         target_client_id = client_id
 
-    items = selection_service.list_queue(db, target_client_id, queue_date, tier)
+    items = selection_service.list_queue(db, target_client_id, queue_date, tier, table)
     product_ids = [c.product_id for c in items]
     # SQLite 常见构建的绑定参数上限为 999；生产队列可能超过 1000 条，必须分批加载。
     products: dict[str, Product] = {}
@@ -214,3 +253,146 @@ def list_queue(
             ]
         }
     )
+
+
+# ---------- 类目映射（FastMoss 二级 cid） ----------
+
+
+@router.post("/categories/sync")
+def sync_categories(
+    body: schemas.FastMossCategorySyncRequest,
+    client: CollectorClient = Depends(require_client),
+    db: Session = Depends(get_db),
+):
+    """同步 FastMoss 类目树（一级/二级 c_code）。"""
+    result = category_service.sync_categories(
+        db, body.region, [item.model_dump() for item in body.categories]
+    )
+    return ok(result)
+
+
+@router.get("/categories")
+def list_categories(
+    region: str = Query(default="MX"),
+    client: CollectorClient = Depends(require_client),
+    db: Session = Depends(get_db),
+):
+    """列出已同步的 FastMoss 类目树，供页面核对映射。"""
+    rows = db.query(Category).filter(
+        Category.source == "fastmoss", Category.region == region
+    ).order_by(Category.level.asc(), Category.external_category_id.asc()).all()
+    return ok(
+        {
+            "items": [
+                {
+                    "c_code": row.external_category_id,
+                    "c_name": row.name,
+                    "parent_cid": row.parent_id,
+                    "level": row.level,
+                }
+                for row in rows
+            ]
+        }
+    )
+
+
+@router.post("/category-mappings/build")
+def build_category_mappings(
+    body: schemas.CategoryMappingBuildRequest,
+    client: CollectorClient = Depends(require_client),
+    db: Session = Depends(get_db),
+):
+    """生成/刷新 TK → FastMoss 类目映射（自动匹配）。"""
+    groups = [item.model_dump() for item in body.groups] if body.groups else None
+    if groups is None:
+        plan = rank_selection_service.build_category_plan(
+            db, client.client_id, region=body.region, top_n=body.top_n
+        )
+        groups = [
+            {
+                "level1_cate_name": group.get("tk_l1_name", ""),
+                "level2_cate_name": group.get("tk_l2_name", ""),
+                "level3_cate_name": group.get("tk_l3_name", ""),
+            }
+            for group in plan["groups"]
+        ]
+        warnings = plan.get("warnings", [])
+    else:
+        warnings = []
+    mapped = category_service.build_mappings(db, body.region, groups)
+    return ok({"items": mapped, "warnings": warnings})
+
+
+@router.get("/category-mappings")
+def list_category_mappings(
+    region: str = Query(default="MX"),
+    status: str | None = Query(default=None),
+    client: CollectorClient = Depends(require_client),
+    db: Session = Depends(get_db),
+):
+    """查询类目映射，status=unmatched 可快速定位降级类目。"""
+    rows = category_service.list_mappings(db, region, status)
+    return ok({"items": [schemas.category_mapping_out(row) for row in rows]})
+
+
+@router.post("/category-mappings")
+def create_manual_mapping(
+    body: schemas.CategoryManualMappingRequest,
+    client: CollectorClient = Depends(require_client),
+    db: Session = Depends(get_db),
+):
+    """人工指定类目映射；后续自动流程不会覆盖。"""
+    mapping = category_service.manual_mapping(
+        db,
+        body.region,
+        tk_l1_name=body.level1_cate_name,
+        tk_l2_name=body.level2_cate_name,
+        tk_l3_name=body.level3_cate_name,
+        fastmoss_l1_cid=body.fastmoss_l1_cid,
+        fastmoss_l2_cid=body.fastmoss_l2_cid,
+    )
+    return ok(schemas.category_mapping_out(mapping))
+
+
+# ---------- 榜单选品 v3 ----------
+
+
+@router.post("/selection/rank/plan")
+def rank_category_plan(
+    body: schemas.RankCategoryPlanRequest,
+    client: CollectorClient = Depends(require_client),
+    db: Session = Depends(get_db),
+):
+    """返回当前应采集的类目清单（TK 分组 + FastMoss l1/l2 cid）。"""
+    plan = rank_selection_service.build_category_plan(
+        db, client.client_id, region=body.region, top_n=body.top_n
+    )
+    return ok(
+        {
+            "snapshot": schemas.market_snapshot_out(plan["snapshot"]) if plan["snapshot"] else None,
+            "groups": plan["groups"],
+            "collection_plan": plan["collection_plan"],
+            "warnings": plan["warnings"],
+        }
+    )
+
+
+@router.post("/selection/rank/queue/generate")
+def generate_rank_queue(
+    body: schemas.RankQueueGenerateRequest,
+    client: CollectorClient = Depends(require_client),
+    db: Session = Depends(get_db),
+):
+    """生成榜单选品表（v3 类目驱动评分）；重跑覆盖当日 rank-v3 队列。"""
+    queue_date = body.queue_date or datetime.now().strftime("%Y-%m-%d")
+    result = rank_selection_service.generate_rank_queue(
+        db,
+        client.client_id,
+        queue_date,
+        region=body.region,
+        top_n=body.top_n,
+        p0_min=body.p0_min,
+        p0_limit=body.p0_limit,
+        force=body.force,
+    )
+    return ok({"queue_date": queue_date, **result})
