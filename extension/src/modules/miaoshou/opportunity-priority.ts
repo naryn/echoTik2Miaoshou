@@ -134,6 +134,44 @@ export function rankOpportunities(
 }
 
 /**
+ * 按商机类型交错簇顺序（关键词、商品、关键词、商品…）
+ *
+ * 商品商机的搜索量普遍为 0，全局按优先级排序会被关键词簇挤到队尾；
+ * 交错后两类商机都能在单次提交上限用尽前被处理。
+ * 簇类型取成员多数：商品商机占一半以上视为商品簇。
+ * @param clusters 已按优先级降序的簇
+ * @param rows 全部商机（用于判定成员类型）
+ */
+export function interleaveByOpportunityType(
+  clusters: OpportunityClusterSummary[],
+  rows: OpportunityBrief[],
+): OpportunityClusterSummary[] {
+  const typeById = new Map(
+    rows.map((row) => [
+      row.id,
+      String(row.opportunityType ?? '').toUpperCase() === 'PRODUCT' ? 'PRODUCT' : 'KEYWORD',
+    ]),
+  );
+  const keyword: OpportunityClusterSummary[] = [];
+  const product: OpportunityClusterSummary[] = [];
+  for (const cluster of clusters) {
+    const productMembers = cluster.memberIds.filter(
+      (id) => typeById.get(id) === 'PRODUCT',
+    ).length;
+    const isProduct =
+      cluster.memberIds.length > 0 && productMembers * 2 >= cluster.memberIds.length;
+    (isProduct ? product : keyword).push(cluster);
+  }
+  const out: OpportunityClusterSummary[] = [];
+  const rounds = Math.max(keyword.length, product.length);
+  for (let i = 0; i < rounds; i += 1) {
+    if (keyword[i]) out.push(keyword[i]);
+    if (product[i]) out.push(product[i]);
+  }
+  return out;
+}
+
+/**
  * 簇内商机排序：优先级降序；同分时搜索量高者优先
  * @param members 商机
  * @param priority 商机优先级表

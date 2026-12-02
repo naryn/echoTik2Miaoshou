@@ -760,8 +760,12 @@ async function loadSnapshots(): Promise<void> {
     const r = await sendMsg('snapshot.list', {
       status: snapFilter.value.status || undefined,
       source_platform: snapFilter.value.source_platform || undefined,
-      date_from: snapFilter.value.date_from ? new Date(snapFilter.value.date_from).toISOString() : undefined,
-      date_to: snapFilter.value.date_to ? new Date(snapFilter.value.date_to + 'T23:59:59').toISOString() : undefined,
+      date_from: snapFilter.value.date_from
+        ? new Date(`${snapFilter.value.date_from}T00:00:00.000Z`).toISOString()
+        : undefined,
+      date_to: snapFilter.value.date_to
+        ? new Date(`${snapFilter.value.date_to}T23:59:59.999Z`).toISOString()
+        : undefined,
       per_page: 20,
     });
     snapshots.value = r.items;

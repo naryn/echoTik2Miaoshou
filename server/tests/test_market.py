@@ -111,6 +111,39 @@ def test_market_snapshot_upload_and_latest(client):
     assert hot["price"] == 15.9
 
 
+def test_hot_products_keep_same_title_when_id_present(client):
+    """热销榜带 TikTok 商品 ID 时，同名不同商品不能按标题去重。"""
+    headers = register_client(client)["headers"]
+    payload = _payload()
+    payload["hot_products"] = [
+        {
+            "lead_id": "7300000000000000001",
+            "external_product_id": "7300000000000000001",
+            "title": "Organizador de cocina",
+            "level1_cate_name": "居家日用",
+            "rank_position": 1,
+        },
+        {
+            "lead_id": "7300000000000000002",
+            "external_product_id": "7300000000000000002",
+            "title": "Organizador de cocina",
+            "level1_cate_name": "居家日用",
+            "rank_position": 2,
+        },
+        {
+            # 无商品 ID 的来源（202 卡片）仍按标题去重
+            "lead_id": "hot-no-id",
+            "external_product_id": "0",
+            "title": "Organizador de cocina",
+            "level1_cate_name": "居家日用",
+            "rank_position": 3,
+        },
+    ]
+    resp = client.post("/v1/market/keywords/snapshots", json=payload, headers=headers)
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["data"]["hot_product_count"] == 2
+
+
 def test_market_snapshot_request_id_is_idempotent(client):
     headers = register_client(client)["headers"]
 

@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import { minMax, parseCount } from '@/modules/miaoshou/opportunity-priority';
+import {
+  interleaveByOpportunityType,
+  minMax,
+  parseCount,
+} from '@/modules/miaoshou/opportunity-priority';
+import type { OpportunityBrief, OpportunityClusterSummary } from '@/shared/types/opportunity';
 
 describe('parseCount', () => {
   it('解析妙手的粗桶与单位字符串', () => {
@@ -26,5 +31,60 @@ describe('minMax', () => {
   });
   it('空数组返回空', () => {
     expect(minMax([])).toEqual([]);
+  });
+});
+
+describe('interleaveByOpportunityType', () => {
+  const brief = (id: string, opportunityType?: 'PRODUCT' | 'KEYWORD'): OpportunityBrief => ({
+    id,
+    title: id,
+    keywords: '',
+    site: 'MX',
+    cat: 'c',
+    ...(opportunityType ? { opportunityType } : {}),
+  });
+
+  const cluster = (
+    rep: string,
+    memberIds: string[],
+    priority: number,
+  ): OpportunityClusterSummary => ({
+    id: 0,
+    rep,
+    keywords: [],
+    opportunityCount: memberIds.length,
+    searchVolumeSum: 0,
+    competitorAvg: 0,
+    videoPvAvg: 0,
+    hotRatio: 0,
+    freshness: 0,
+    delta7d: null,
+    priority,
+    memberIds,
+  });
+
+  it('商品簇与关键词簇交错，商品簇不再被挤到队尾', () => {
+    const rows = [brief('k1'), brief('k2'), brief('k3'), brief('p1', 'PRODUCT')];
+    const clusters = [
+      cluster('K1', ['k1'], 90),
+      cluster('K2', ['k2'], 80),
+      cluster('K3', ['k3'], 70),
+      cluster('P1', ['p1'], 10),
+    ];
+    expect(interleaveByOpportunityType(clusters, rows).map((item) => item.rep)).toEqual([
+      'K1',
+      'P1',
+      'K2',
+      'K3',
+    ]);
+  });
+
+  it('只有关键词簇时保持原有优先级顺序', () => {
+    const rows = [brief('k1'), brief('k2')];
+    const clusters = [cluster('K1', ['k1'], 90), cluster('K2', ['k2'], 80)];
+    expect(interleaveByOpportunityType(clusters, rows).map((item) => item.rep)).toEqual([
+      'K1',
+      'K2',
+    ]);
   });
 });

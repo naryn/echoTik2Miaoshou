@@ -1008,9 +1008,8 @@ def generate_rank_queue(
         group_hp_items = [
             item for item in high_potential if _market_group_key(item) == group["category_key"]
         ]
-        group_hot_items = [
-            item for item in hot_products if _market_group_key(item) == group["category_key"]
-        ]
+        # 热销榜是全站榜单，类目体系与商机不同，按 TikTok 商品 ID/标题跨类目匹配
+        group_hot_items = hot_products
         high_potential_snapshot = bool(high_potential)
         hot_snapshot_exists = bool(hot_products)
 
@@ -1192,9 +1191,8 @@ def rank_detail_targets(
         group_hp_items = [
             item for item in high_potential if _market_group_key(item) == group["category_key"]
         ]
-        group_hot_items = [
-            item for item in hot_products if _market_group_key(item) == group["category_key"]
-        ]
+        # 热销榜是全站榜单，类目体系与商机不同，按 TikTok 商品 ID/标题跨类目匹配
+        group_hot_items = hot_products
         sales_scores = _percentile_scores([candidate.sales for candidate in candidates])
 
         for index, candidate in enumerate(candidates):

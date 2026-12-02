@@ -4,6 +4,8 @@
 > 版本：V1.0 · 2026-11-04  
 > 实施目标：仅 Chrome 扩展负责浏览器采集；远程 API + PostgreSQL 负责任务和数据持久化。不使用本地 Python/SQLite，不使用 EchoTik 官方付费 API，不做远程主动控制、多客户端负载调度或验证码自动破解。
 
+> **实施现状（2026-11-30）**：管理台已由 Side Panel 改为独立窗口（`extension/src/entrypoints/manager`），并新增选品、跨类目选品、商机提报、店铺抓取/店铺库、定价、SKU 词库等页面；服务端当前为 SQLite。本文保留 MVP 阶段需求原文，功能现状与验证情况以 [README](../README.md) 为准。
+
 ---
 
 ## 0. 交付目标与必须完成的端到端场景

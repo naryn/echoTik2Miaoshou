@@ -1,0 +1,9 @@
+{"event": "collect_start", "collected_at": "2026-11-27T19:09:33Z", "source": "server/data/echotik.db (products + rank_entries + rank_snapshots)", "region": "MX"}
+{"event": "data_summary", "products_total": 223, "rank_entries_total": 305, "sales_ranking_count": 44, "trending_ranking_count": 28, "gmv_ranking_count": 0, "note_gmv_ranking": "数据中无原生「销售额榜」快照（ranking_type 仅 daily:top-sold / daily:news-burst / products），GMV 以商品级 gmv 字段呈现"}
+{"event": "limitations", "all_cross_border": "全部 223 条商品 seller_type=3（跨境店），无本土店样本，无法做本土店 vs 跨境店对比", "category_bias": "类目高度集中于「居家日用/节庆及派对用品」（圣诞装饰），其他类目样本极少", "sales_period": "销量口径为 FastMoss 榜单销量字段（rank_snapshots.d_type=28，近30天口径），单一采集时间点，非严格 7/30 天分桶", "missing_fields": "rating / review_count / video_count / total_sales 等字段原始数据未采集，置 null"}
+{"event": "collect_end", "collected_at": "2026-11-27T19:09:33Z"}
+{"event": "collect_start", "collected_at": "2026-11-28T01:00:00Z", "source": "FastMoss 周榜 date_type=2&date_value=2026-47 (第47周)", "region": "MX", "method": "UI翻页读DOM, 未访问详情页"}
+{"event": "data_summary", "categories": {"Womenswear": 2, "Shoes": 6, "Kitchenware": 11, "Pet Supplies": 17, "Toys & Hobbies": 19}, "per_category": 100, "total_rows": 500, "unique_products": 499, "date_type": 2, "date_value": "2026-47"}
+{"event": "note_time_period", "weekly_week_47": "2026-11-16 ~ 2026-11-22（最近完整周）", "monthly_current_no_data": "当前月2026-11未完结无数据", "monthly_format": "date_value=YYYY-MM", "weekly_format": "date_value=YYYY-WW"}
+{"event": "data_quality", "toys_artifacts": 3, "artifact_text": "De regalo: envío exprés exclusivo. (FastMoss赠品横幅非标题)", "short_titles": 3}
+{"event": "collect_end", "collected_at": "2026-11-28T01:10:00Z"}

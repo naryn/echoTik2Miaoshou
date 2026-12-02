@@ -25,10 +25,14 @@ import { OPPORTUNITY_SHOTS } from './shots';
 
 /** 单批候选数（校准值：批越大越容易漏项/放宽标准） */
 export const SCORE_BATCH_SIZE = 8;
+/** 复核批次大小：小批输出，避免 token 截断导致缺项 */
+export const VERIFY_BATCH_SIZE = 8;
 /** 向量召回条数（只负责不漏，排序以 LLM 分为准） */
 export const PREFILTER_TOP_K = 12;
 /** 提报门槛 */
 export const DEFAULT_MIN_SCORE = 60;
+/** 分数缓存版本：提示词或打分规则变更时递增，旧缓存自动失效 */
+export const SCORE_PROMPT_VERSION = 'v7';
 
 /** 聊天消息 */
 export interface ChatMessage {
@@ -71,6 +75,8 @@ export function extractJson(text: string): unknown {
   let body = String(text).trim();
   const fence = body.match(/```(?:json)?\s*([\s\S]*?)```/i);
   if (fence) body = fence[1].trim();
+  // 部分订阅转 API 网关会给 JSON 包一层 <escape> 标签
+  body = body.replace(/<\/?escape>/gi, '').trim();
   try {
     return JSON.parse(body);
   } catch {
@@ -83,14 +89,23 @@ export function extractJson(text: string): unknown {
     const start = body.indexOf(open);
     const end = body.lastIndexOf(close);
     if (start >= 0 && end > start) {
-      try {
-        return JSON.parse(body.slice(start, end + 1));
-      } catch {
-        // 忽略，尝试下一种
+      const slice = body.slice(start, end + 1);
+      for (const candidate of [slice, slice.replace(/,\s*([}\]])/g, '$1')]) {
+        try {
+          return JSON.parse(candidate);
+        } catch {
+          // 忽略，尝试下一种
+        }
       }
     }
   }
   return null;
+}
+
+/** `/api/chat` 调用选项 */
+export interface ChatJsonOptions {
+  /** 采样温度，默认 0（确定性打分） */
+  temperature?: number;
 }
 
 /**
@@ -98,11 +113,13 @@ export function extractJson(text: string): unknown {
  * @param config LLM 配置
  * @param messages 消息
  * @param numPredict 输出 token 上限
+ * @param options 采样选项
  */
 export async function chatJson(
   config: LlmConfig,
   messages: ChatMessage[],
   numPredict = 1000,
+  options: ChatJsonOptions = {},
 ): Promise<unknown> {
   const timeoutMs = config.timeout_ms || DEFAULT_TIMEOUT_MS;
   let lastError: unknown = null;
@@ -117,7 +134,7 @@ export async function chatJson(
           stream: false,
           format: 'json',
           think: false,
-          options: { temperature: 0, num_predict: numPredict },
+          options: { temperature: options.temperature ?? 0, num_predict: numPredict },
         },
         timeoutMs,
       );
@@ -127,6 +144,87 @@ export async function chatJson(
       lastError = new Error('模型返回不是合法 JSON');
     } catch (e) {
       lastError = e;
+    }
+  }
+  throw lastError instanceof Error ? lastError : new Error('LLM 调用失败');
+}
+
+/**
+ * OpenAI 兼容网关配置（本地 sub2api / chatgpt2api 等订阅转 API 服务）
+ */
+export interface OpenAIChatConfig {
+  /** 服务地址，需带 /v1 */
+  base_url: string;
+  /** Bearer 鉴权 Key，留空则不发送 Authorization */
+  api_key: string;
+  model: string;
+  timeout_ms: number;
+}
+
+/**
+ * 调用 OpenAI 兼容 `/chat/completions` 并解析 JSON（失败重试 1 次）。
+ * 用 `response_format: json_object` 约束输出；网关不支持时由调用方降级。
+ * @param config 网关配置
+ * @param messages 消息
+ * @param maxTokens 输出 token 上限
+ * @param options 采样选项
+ */
+export async function chatJsonOpenAI(
+  config: OpenAIChatConfig,
+  messages: ChatMessage[],
+  maxTokens = 1000,
+  options: ChatJsonOptions = {},
+): Promise<unknown> {
+  const timeoutMs = config.timeout_ms || DEFAULT_TIMEOUT_MS;
+  const url = `${config.base_url.replace(/\/$/, '')}/chat/completions`;
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (config.api_key.trim()) headers.Authorization = `Bearer ${config.api_key.trim()}`;
+  let lastError: unknown = null;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const res = await fetch(url, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          model: config.model,
+          messages,
+          stream: false,
+          temperature: options.temperature ?? 0,
+          max_tokens: maxTokens,
+          response_format: { type: 'json_object' },
+        }),
+        signal: controller.signal,
+      });
+      if (!res.ok) {
+        // 带上网关返回的错误描述（如 Invalid API key / model_not_found），便于定位 401/404
+        const detail = await res
+          .text()
+          .then((body) => {
+            try {
+              const error = (JSON.parse(body) as { error?: { message?: string } }).error;
+              return error?.message ?? body;
+            } catch {
+              return body;
+            }
+          })
+          .catch(() => '');
+        const suffix = detail.trim() ? `：${detail.trim().slice(0, 200)}` : '';
+        throw new Error(`OpenAI 兼容接口 HTTP ${res.status}${suffix}`);
+      }
+      const data = (await res.json()) as { choices?: { message?: { content?: unknown } }[] };
+      const content = data.choices?.[0]?.message?.content;
+      const text = Array.isArray(content)
+        ? (content as { text?: string }[]).map((part) => part.text ?? '').join('')
+        : String(content ?? '');
+      const parsed = extractJson(text);
+      if (parsed) return parsed;
+      lastError = new Error('模型返回不是合法 JSON');
+    } catch (e) {
+      lastError = e;
+    } finally {
+      clearTimeout(timer);
     }
   }
   throw lastError instanceof Error ? lastError : new Error('LLM 调用失败');
@@ -155,6 +253,27 @@ export async function embedTexts(config: LlmConfig, texts: string[]): Promise<nu
     out.push(...(embeddings as number[][]));
   }
   return out;
+}
+
+/**
+ * 读取本地 Ollama 已安装模型列表（`/api/tags`）。
+ * 网络/服务不可用时抛出错误，由调用方决定回退模型。
+ * @param baseUrl Ollama 根地址
+ * @param timeoutMs 超时
+ */
+export async function listOllamaModels(baseUrl: string, timeoutMs = 10_000): Promise<string[]> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(`${baseUrl.replace(/\/$/, '')}/api/tags`, {
+      signal: controller.signal,
+    });
+    if (!res.ok) throw new Error(`Ollama HTTP ${res.status}`);
+    const data = (await res.json()) as { models?: { name?: string }[] };
+    return (data.models ?? []).map((m) => m.name ?? '').filter(Boolean);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /** 连接测试结果 */
@@ -510,35 +629,43 @@ export async function scoreAndPick(
     }
   }
 
-  // 二段复核：仅 ≥ 门槛的候选
+  // 二段复核：仅 ≥ 门槛的候选；分批请求，缺项不压分（避免截断误杀高分）
   scored.sort((a, b) => b.score - a.score);
   const above = scored.filter((s) => s.score >= options.minScore);
   if (above.length && requiredType) {
-    try {
-      const payload = await chatJson(
-        config,
-        [
-          {
-            role: 'system',
-            content:
-              'Eres verificador estricto de coincidencia producto-oportunidad en TikTok Shop. Ante la duda, ok=false. Devuelve SOLO JSON.',
-          },
-          { role: 'user', content: buildVerifyPrompt(opp, requiredType, requiredAttrs, above) },
-        ],
-        600,
-      );
-      const checks = parseVerifyPayload(payload, above.length);
-      above.forEach((item, index) => {
-        const check = checks.get(index + 1);
-        if (!check || !check.ok) {
-          item.score = Math.min(item.score, 55);
-          item.highConfidence = false;
-          item.reason = `${item.reason} | 复核未通过${check?.missing ? `:${check.missing}` : ''}`;
-        }
-      });
-    } catch {
-      // 复核失败不阻断，保留原分并标记降级
-      degraded = true;
+    for (let start = 0; start < above.length; start += VERIFY_BATCH_SIZE) {
+      const chunk = above.slice(start, start + VERIFY_BATCH_SIZE);
+      try {
+        const payload = await chatJson(
+          config,
+          [
+            {
+              role: 'system',
+              content:
+                'Eres verificador estricto de coincidencia producto-oportunidad en TikTok Shop. Ante la duda, ok=false. Devuelve SOLO JSON.',
+            },
+            { role: 'user', content: buildVerifyPrompt(opp, requiredType, requiredAttrs, chunk) },
+          ],
+          Math.min(1600, 320 + chunk.length * 80),
+        );
+        const checks = parseVerifyPayload(payload, chunk.length);
+        chunk.forEach((item, index) => {
+          const check = checks.get(index + 1);
+          if (!check) {
+            // 模型漏项/输出截断：视为「未复核」，保留原分而不是压到 55
+            item.reason = `${item.reason} | 复核缺项(保留原分)`;
+            return;
+          }
+          if (!check.ok) {
+            item.score = Math.min(item.score, 55);
+            item.highConfidence = false;
+            item.reason = `${item.reason} | 复核未通过${check.missing ? `:${check.missing}` : ''}`;
+          }
+        });
+      } catch {
+        // 复核失败不阻断，保留原分并标记降级
+        degraded = true;
+      }
     }
   }
 

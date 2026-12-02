@@ -17,13 +17,17 @@ import {
   saveClientIdentity,
   FIXED_SERVER_URL,
   DEV_SERVER_URL,
+  DEFAULT_LOCALIZATION_LLM_CONFIG,
+  loadLocalizationConfig,
+  loadImageGenConfig,
+  loadMiaoshouOpenApiConfig,
   storageGet,
   storageGetMany,
   storageSet,
   type OutboxEvent,
 } from '@/modules/storage';
 import { createApiClient, ApiError, type ApiClient } from '@/modules/api/client';
-import { collectMarketFromCdp, testMarketCdp } from '@/modules/market/cdp';
+import { collectMarketFromMiaoshou } from '@/modules/market/miaoshou-source';
 import { createEchoTikAdapter, type EchoTikTransport } from '@/modules/echotik/adapter';
 import {
   collectSimilarRankingEntries,
@@ -70,6 +74,7 @@ import {
   IMAGE_SEARCH_ENTRY_URL,
   hasCrossBorderFilter,
   imageSearchFileName,
+  sniffImageSearchMime,
   validateImageSearchBytes,
 } from '@/modules/fastmoss/image-search';
 import { createRankingAdapter, resolveSource, type RankingTransports } from '@/modules/ranking/registry';
@@ -80,18 +85,83 @@ import {
   appendSubmissionLedger,
   listShopProducts,
   loadPreviousVolumes,
+  markOpportunityWords,
+  mergeSubmissionLedger,
   pruneOpportunitySnapshots,
   readScoreCache,
   recentSubmittedPairs,
   replaceShopProducts,
   saveOpportunitySnapshots,
+  SCORE_TTL_HIGH_MS,
+  SCORE_TTL_LOW_MS,
   shopProductsStats,
   getShopSyncState,
+  skippedOpportunityWords,
   writeScoreCache,
 } from '@/modules/opportunity/library';
 import { clusterOpportunities } from '@/modules/miaoshou/opportunity-cluster';
+import {
+  createErpFetch,
+  fetchInErpPage,
+  type ErpBridgeRequest,
+  type ErpBridgeResult,
+} from '@/modules/miaoshou/erp-bridge';
+import { runErpOp, type ErpOp, type ErpOpsDeps } from '@/modules/miaoshou/erp-ops';
+import { MiaoshouWebClient } from '@/modules/miaoshou/web/client';
+import { createMiaoshouClientRegistry } from '@/modules/miaoshou/web/client-registry';
+import {
+  decideOpportunityAutoRun,
+  normalizeOpportunitySchedule,
+} from '@/modules/miaoshou/opportunity-schedule';
+import { BackgroundBridgeTransport } from '@/modules/miaoshou/web/transport';
+import { SubmissionClaims, createStorageClaimStore } from '@/modules/miaoshou/web/rate-limit';
+import {
+  SubmissionOutbox,
+  createIndexedDbOutboxStore,
+  toOutboxItem,
+} from '@/modules/miaoshou/web/outbox';
+import { resolveSubmitMode } from '@/modules/miaoshou/web/policy';
+import { fetchSupportShops } from '@/modules/miaoshou/opportunity-api';
 import { rankClusters, rankOpportunities } from '@/modules/miaoshou/opportunity-priority';
-import { embedTexts, scoreAndPick, testLlm } from '@/modules/llm/client';
+import {
+  chatJson,
+  chatJsonOpenAI,
+  embedTexts,
+  listOllamaModels,
+  SCORE_PROMPT_VERSION,
+  scoreAndPick,
+  testLlm,
+} from '@/modules/llm/client';
+import {
+  chooseCrossCategoryModel,
+  judgeCrossCategoryItems,
+  type CrossCategoryApprovedItem,
+  type CrossCategorySourceItem,
+} from '@/modules/llm/cross-category';
+import {
+  applySkuDictionary,
+  buildLocalizationMessages,
+  mergeSkuMappings,
+  parseLocalizationPayload,
+  resolveSkuMappingConflicts,
+  translateSkuItems,
+} from '@/modules/miaoshou/product-localization';
+import {
+  buildCategoryFitMessages,
+  detectCategoryMismatch,
+  parseCategoryFitPayload,
+} from '@/modules/miaoshou/category-fit';
+import { recordSkuTerms } from '@/modules/miaoshou/sku-terms';
+import {
+  cancelImageGenTask,
+  getImageGenResult,
+  listImageGenTasks,
+  removeImageGenTask,
+  resumeImageGenQueue,
+  submitImageGenTask,
+} from '@/modules/image-gen/queue';
+import { fetchImageReference, testImageProvider } from '@/modules/image-gen/providers';
+import { appendLocalizationHistory, buildSkuTerms } from '@/modules/miaoshou/localization-history';
 import {
   createTaskStateMachine,
   isTerminal,
@@ -105,7 +175,10 @@ import type {
   SelectionPipelineState,
   MarketSyncReport,
   SelectionWatchlistShop,
+  CrossCategoryRunState,
+  CrossCategoryCategoryState,
 } from '@/shared/types/messages';
+import type { LlmConfig } from '@/shared/types/opportunity';
 import {
   ERROR_CODES,
   type AuthMe,
@@ -125,16 +198,21 @@ import {
   type ShopSearchLastSync,
   type ShopSortKey,
   type TaskStatus,
+  DEFAULT_SUBMIT_MIN_SCORE,
 } from '@/shared/types';
 
 const EXT_VERSION = '0.3.0';
 const ALARM_TICK = 'echotik-tick';
+/** 商机定时试运行 alarm（管理台页面托管，只跑 dry-run） */
+const OPPORTUNITY_AUTO_ALARM = 'opportunity-auto-run';
 /** 强制更新检查间隔（自动检查，用户手动检测不受此限制） */
 const UPDATE_CHECK_INTERVAL_MS = 10 * 60 * 1000;
 /** 图片收集单张上限（与服务端 MAX_IMAGE_BYTES 保持一致） */
 const MAX_IMAGE_UPLOAD_BYTES = 8 * 1024 * 1024;
 /** 妙手 ERP「TikTok 采集箱」：按标题搜索的落地页 */
 const MIAOSHOU_COLLECT_BOX_URL = 'https://erp.91miaoshou.com/tiktok/collect_box/items';
+/** 妙手 ERP 商机中心：商机提报请求通道与市场同步的落地页 */
+const MIAOSHOU_OPPORTUNITY_URL = 'https://erp.91miaoshou.com/tiktok/item/opportunity/index';
 
 /** 按运行浏览器的本地日历获取昨日，日榜只请求已完整结算的日期。 */
 function yesterdayDate(): string {
@@ -279,10 +357,16 @@ export default defineBackground(() => {
   });
   browser.runtime.onStartup.addListener(() => {
     void reconcile('onStartup');
+    void syncOpportunityAlarm('onStartup');
   });
   browser.alarms.onAlarm.addListener((alarm) => {
-    if (alarm.name === ALARM_TICK) void handleTick();
+    if (alarm.name === ALARM_TICK) {
+      void handleTick();
+      // 图片生成与账号授权无关，单独兜底推进（SW 被回收后靠这里续跑）
+      void resumeImageGenQueue().catch(() => undefined);
+    }
     if (alarm.name === 'runner-next') void handleRunnerNextAlarm();
+    if (alarm.name === OPPORTUNITY_AUTO_ALARM) void handleOpportunityAutoRunAlarm();
   });
   browser.tabs.onRemoved.addListener((tabId) => {
     void clearWorkerTabIfMatches(tabId).then(() => reconcile('tabs.onRemoved'));
@@ -318,6 +402,8 @@ export default defineBackground(() => {
 
   // 周期 alarm：reconcile + outbox 同步（周期 1 分钟，≥ 0.5 分钟约束）
   void browser.alarms.create(ALARM_TICK, { periodInMinutes: 1 });
+  // 商机定时试运行：SW 重启后按保存的配置恢复/清理 alarm（不立即触发）
+  void syncOpportunityAlarm('startup').catch(() => undefined);
   // 启动即校验一次版本，保证旧版本一打开就被拦在使用入口之外
   void checkForceUpdate(true);
 
@@ -344,6 +430,7 @@ export default defineBackground(() => {
     await storageSet('extension_version', EXT_VERSION);
     await ensureInstallId();
     await refreshAuthIdentity().catch(() => null);
+    await syncOpportunityAlarm('onInstalled').catch(() => undefined);
   }
 
   /** 是否“账号已在其他设备登录”错误 */
@@ -1288,6 +1375,10 @@ export default defineBackground(() => {
     await checkForceUpdate();
     if (!(await storageGet('client_id'))) return; // 未授权/被顶下线：等待重新激活
     await syncOutbox();
+    // 提报结果回传：上次运行遗留的条目在启动后补发，失败保留
+    await submissionOutbox()
+      .flush()
+      .catch(() => undefined);
     // 业务数据同步（商机配置/运行状态/店铺同步状态/提报台账），最多每 5 分钟一次
     if (Date.now() - businessPushAt > 5 * 60 * 1000) {
       businessPushAt = Date.now();
@@ -1527,9 +1618,14 @@ export default defineBackground(() => {
   /**
    * 执行榜单抓取：EchoTik 分页 → 远程快照（部分上传失败保留 PARTIAL）
    * @param query 查询条件
+   * @param options.resetCancel 是否重置取消标记（跨类目流程复用同一标记时传 false）
+   * @returns 快照 ID、抓取条目与结束原因（验证未完成时 snapshotId 为空）
    */
-  async function runRankingCollect(query: RankingQuery): Promise<void> {
-    rankingCancelled = false;
+  async function runRankingCollect(
+    query: RankingQuery,
+    options: { resetCancel?: boolean } = {},
+  ): Promise<{ snapshotId: string; entries: ProductRankingEntry[]; reason: string }> {
+    if (options.resetCancel !== false) rankingCancelled = false;
     rankingProgress = {
       running: true,
       fetched: 0,
@@ -1560,7 +1656,9 @@ export default defineBackground(() => {
     // 人工验证完成，再创建快照、请求 API，避免产生 0 条 FAILED 快照。
     if (source === 'FASTMOSS') {
       const ready = await refreshFastMossAndAwaitVerification();
-      if (!ready) return;
+      if (!ready) {
+        return { snapshotId: '', entries: [], reason: 'WAITING_VERIFICATION' };
+      }
     }
 
     // 把一级分类名写进 filter_json：服务端历史榜单列表直接展示中文名，
@@ -1762,9 +1860,11 @@ export default defineBackground(() => {
         ? 'PARTIAL'
         : 'COMPLETED';
     await getApi().finishSnapshot(snapshot.snapshot_id, finalStatus, uploaded).catch(() => undefined);
-    rankingProgress = { ...rankingProgress, running: false, done: true, reason: uploadFailed ? 'UPLOAD_PARTIAL' : reason, fetched: entries.length };
+    const finalReason = uploadFailed ? 'UPLOAD_PARTIAL' : reason;
+    rankingProgress = { ...rankingProgress, running: false, done: true, reason: finalReason, fetched: entries.length };
     await broadcastState();
     void total;
+    return { snapshotId: snapshot.snapshot_id, entries, reason: finalReason };
   }
 
   /**
@@ -1809,23 +1909,18 @@ export default defineBackground(() => {
   }
 
   /**
-   * 单件商品直接采集：解析服务端商品 → 创建单商品批次（强制重抓）→ 启动并领取首件
-   * 用于在「商品列表」页快速验证 TikTok 详情页 + 妙手 ERP 采集链路
-   * @param externalProductId TikTok 商品 ID
-   * @param region 站点（配合外部 ID 精确定位服务端商品）
+   * 新批次前置检查：单客户端只允许一个活跃批次。
+   * 上次异常退出（SW 重启/页面停滞）会留下僵尸 RUNNING 批次，直接阻塞新批次创建，
+   * 这里先结束它再继续，并把被结束的批次回传给界面；
+   * PAUSED 属于用户主动暂停，不自动结束，改为明确提示。
+   * @returns 被结束的残留批次 ID
    */
-  async function collectSingleProduct(
-    externalProductId: string,
-    region: string,
-  ): Promise<{ batch_id: string; closed_batch_ids?: string[] }> {
+  async function prepareBatchSlot(): Promise<string[]> {
     const cp = await loadCheckpoint();
     if (cp.active_task_id) {
-      throw new Error('当前有任务正在执行，请先完成或暂停后再采集');
+      throw new Error('当前有任务正在执行，请先完成或暂停后再试');
     }
     const api = getApi();
-    // 单客户端只允许一个活跃批次：上次异常退出（SW 重启/页面停滞）会留下僵尸 RUNNING 批次，
-    // 直接阻塞新批次创建，这里先结束它再继续，并把被结束的批次回传给界面；
-    // PAUSED 属于用户主动暂停，不自动结束，改为明确提示
     const closed: string[] = [];
     const running = await api.listBatches({ status: 'RUNNING', per_page: 100 });
     for (const b of running.items) {
@@ -1835,7 +1930,7 @@ export default defineBackground(() => {
     const paused = await api.listBatches({ status: 'PAUSED', per_page: 100 });
     if (paused.items.length > 0) {
       throw new Error(
-        `存在已暂停的批次 ${paused.items[0]!.batch_id}，请先在「任务」页停止后再采集`,
+        `存在已暂停的批次 ${paused.items[0]!.batch_id}，请先在「任务」页停止后再试`,
       );
     }
     if (closed.length > 0) {
@@ -1848,6 +1943,21 @@ export default defineBackground(() => {
         paused: false,
       });
     }
+    return closed;
+  }
+
+  /**
+   * 单件商品直接采集：解析服务端商品 → 创建单商品批次（强制重抓）→ 启动并领取首件
+   * 用于在「商品列表」页快速验证 TikTok 详情页 + 妙手 ERP 采集链路
+   * @param externalProductId TikTok 商品 ID
+   * @param region 站点（配合外部 ID 精确定位服务端商品）
+   */
+  async function collectSingleProduct(
+    externalProductId: string,
+    region: string,
+  ): Promise<{ batch_id: string; closed_batch_ids?: string[] }> {
+    const closed = await prepareBatchSlot();
+    const api = getApi();
     // 本地商品记录只有外部 ID，需先从服务端商品表解析内部 product_id
     const found = await api.listProducts({ keyword: externalProductId, region, per_page: 20 });
     const hit = found.items.find((p) => p.external_product_id === externalProductId);
@@ -1877,6 +1987,47 @@ export default defineBackground(() => {
     await claimAndStart(batch.batch_id);
     await broadcastState();
     return { batch_id: batch.batch_id, closed_batch_ids: closed.length ? closed : undefined };
+  }
+
+  /**
+   * 跨类目池批量创建 ERP 采集批次并立即启动。
+   * 与单商品采集共用前置检查：结束残留 RUNNING 批次、拒绝 PAUSED 批次。
+   * @param productIds 服务端商品 ID 列表（同一商品自动去重）
+   */
+  async function createBatchFromPool(
+    productIds: string[],
+  ): Promise<{ batch_id: string; closed_batch_ids?: string[]; total: number }> {
+    const ids = [...new Set((productIds ?? []).filter((id) => Boolean(id)))];
+    if (!ids.length) {
+      throw new Error('请先勾选要抓取的商品');
+    }
+    const closed = await prepareBatchSlot();
+    const ec = await storageGet('exec_config');
+    const api = getApi();
+    const batch = await api.createBatch({
+      product_ids: ids,
+      interval_seconds: { min: ec.interval_min_sec, max: ec.interval_max_sec },
+      idempotency_key: crypto.randomUUID(),
+      exclude_already_successful: false,
+    });
+    await dlog('background', '跨类目池：已创建 ERP 批次', {
+      batchId: batch.batch_id,
+      total: ids.length,
+    });
+    await api.batchAction(batch.batch_id, 'start', { client_id: await storageGet('client_id') });
+    await saveCheckpoint({
+      ...(await loadCheckpoint()),
+      active_batch_id: batch.batch_id,
+      paused: false,
+      runner_stage: 'IDLE',
+    });
+    await claimAndStart(batch.batch_id);
+    await broadcastState();
+    return {
+      batch_id: batch.batch_id,
+      closed_batch_ids: closed.length ? closed : undefined,
+      total: batch.summary?.total ?? ids.length,
+    };
   }
 
   /**
@@ -2266,11 +2417,11 @@ export default defineBackground(() => {
   }
 
   /** 确保存在一个 FastMoss 榜单页；没有则在后台打开榜单页 */
-  async function ensureFastMossRankTab(): Promise<number> {
+  async function ensureFastMossRankTab(categoryId = '10'): Promise<number> {
     const boardUrl = new URL('https://www.fastmoss.com/zh/e-commerce/newProducts');
     boardUrl.searchParams.set('region', 'MX');
     boardUrl.searchParams.set('page', '1');
-    boardUrl.searchParams.set('l1_cid', '10');
+    boardUrl.searchParams.set('l1_cid', categoryId);
     boardUrl.searchParams.set('is_cross_border', '1');
     boardUrl.searchParams.set('seller_type', '2');
     boardUrl.searchParams.set('pagesize', '10');
@@ -2377,19 +2528,19 @@ export default defineBackground(() => {
   }
 
   /**
-   * 同步商机中心：连接紫鸟 CDP 抓取热词/高潜力商品/热销商品并生成服务端快照。
+   * 同步商机中心：全部通过妙手接口抓取热词/高潜力商品（商机中心）与热销商品
+   * （数据选品热销日榜），生成服务端快照。
    * 只负责上报，不生成队列；失败信息通过 warnings 返回，调用方自行决定是否继续。
    */
   async function syncMarketOpportunity(input: {
     region?: string;
     max_pages?: number;
   }): Promise<MarketSyncReport> {
-    const endpoint = await storageGet('market_cdp_endpoint');
     const region = (input.region ?? 'MX').trim().toUpperCase();
-    const collection = await collectMarketFromCdp(endpoint, {
-      region,
-      maxPages: input.max_pages,
-    });
+    const collection = await collectMarketFromMiaoshou(
+      { fetchImpl: createErpFetch(erpFetchViaTab) },
+      { region, maxPages: input.max_pages },
+    );
     const snapshot = await getApi().createMarketSnapshot({
       request_id: crypto.randomUUID(),
       region,
@@ -2603,6 +2754,351 @@ export default defineBackground(() => {
   const FASTMOSS_SETTLE_MS = 2_000;
   const FASTMOSS_VERIFICATION_WAIT_MS = 5 * 60_000;
 
+  // ---------------- 跨类目选品（类目新品榜 → 轻小件判断 → 独立池） ----------------
+
+  /** 跨类目选品状态（内存态，UI 轮询读取） */
+  let crossCategoryState: CrossCategoryRunState = {
+    running: false,
+    stage: 'IDLE',
+    label: '未运行',
+    total: 0,
+    done: 0,
+    collected: 0,
+    judged: 0,
+    approved: 0,
+    failed: 0,
+    message: '',
+    errors: [],
+    categories: [],
+  };
+  /** 跨类目选品取消标记 */
+  let crossCategoryCancelled = false;
+
+  /** 局部更新跨类目选品状态 */
+  function patchCrossCategory(patch: Partial<CrossCategoryRunState>): void {
+    crossCategoryState = { ...crossCategoryState, ...patch };
+  }
+
+  /** 更新单个类目的执行进度（保持数组不可变，便于 UI 轮询） */
+  function patchCrossCategoryCategory(
+    categoryId: string,
+    patch: Partial<CrossCategoryCategoryState>,
+  ): void {
+    crossCategoryState = {
+      ...crossCategoryState,
+      categories: crossCategoryState.categories.map((row) =>
+        row.id === categoryId ? { ...row, ...patch } : row,
+      ),
+    };
+  }
+
+  /**
+   * 商机匹配使用的本地模型：优先本机 27B（结果缓存 10 分钟），读取失败退回配置模型。
+   * 不回写 llm_config，避免影响其它功能。
+   */
+  let opportunityChatModel: { at: number; model: string } | null = null;
+  async function resolveOpportunityChatLlm(): Promise<LlmConfig> {
+    const base = await storageGet('llm_config');
+    if (opportunityChatModel && Date.now() - opportunityChatModel.at < 10 * 60_000) {
+      return { ...base, model: opportunityChatModel.model };
+    }
+    try {
+      const models = await listOllamaModels(base.base_url);
+      const choice = chooseCrossCategoryModel(models, base.model);
+      opportunityChatModel = { at: Date.now(), model: choice.model };
+      return { ...base, model: choice.model };
+    } catch {
+      return base;
+    }
+  }
+
+  /**
+   * 选择本次判断使用的本地模型：手动指定优先，否则自动挑 27B。
+   * 不改写全局 llm_config，避免影响商机匹配。
+   */
+  async function resolveCrossCategoryModel(override?: string): Promise<{
+    config: LlmConfig;
+    note: string;
+  }> {
+    const base = await storageGet('llm_config');
+    const manual = (override ?? '').trim();
+    if (manual) {
+      return { config: { ...base, model: manual }, note: `使用手动选择模型：${manual}` };
+    }
+    try {
+      const models = await listOllamaModels(base.base_url);
+      const choice = chooseCrossCategoryModel(models, base.model);
+      return { config: { ...base, model: choice.model }, note: choice.note };
+    } catch (e) {
+      return {
+        config: base,
+        note: `读取本地模型列表失败（${e instanceof Error ? e.message : String(e)}），暂用 ${base.model}`,
+      };
+    }
+  }
+
+  /**
+   * 启动跨类目选品：勾选类目逐个抓新品榜（近 7 天、跨境店），
+   * 确定性硬门槛过滤大件/高价，再用本地 LLM 判断轻小件与场景，通过即入池。
+   */
+  async function runCrossCategory(payload: {
+    categories: { id: string; name: string }[];
+    region?: string;
+    limit_per_category?: number;
+    price_cap?: number;
+    min_score?: number;
+    model?: string;
+    extra_block_keywords?: string[];
+  }): Promise<CrossCategoryRunState> {
+    if (crossCategoryState.running) return crossCategoryState;
+    const seenCategoryIds = new Set<string>();
+    const categories = (payload.categories ?? [])
+      .filter((c) => c && String(c.id).trim())
+      .map((c) => ({
+        id: String(c.id).trim(),
+        name: String(c.name ?? '').trim() || String(c.id).trim(),
+      }))
+      .filter((c) => {
+        if (seenCategoryIds.has(c.id)) return false;
+        seenCategoryIds.add(c.id);
+        return true;
+      });
+    if (!categories.length) throw new Error('请至少勾选一个类目');
+    const region = (payload.region || 'MX').trim().toUpperCase() || 'MX';
+    const limitPerCategory = Math.min(Math.max(payload.limit_per_category ?? 100, 10), 100);
+    const priceCap = Math.min(Math.max(payload.price_cap ?? 500, 0), 100_000);
+    const minScore = Math.min(Math.max(payload.min_score ?? 60, 0), 100);
+    const extraKeywords = (payload.extra_block_keywords ?? [])
+      .map((k) => String(k).trim())
+      .filter(Boolean);
+    const { config, note } = await resolveCrossCategoryModel(payload.model);
+
+    crossCategoryCancelled = false;
+    crossCategoryState = {
+      running: true,
+      stage: 'COLLECT',
+      label: '准备中',
+      total: categories.length,
+      done: 0,
+      collected: 0,
+      judged: 0,
+      approved: 0,
+      failed: 0,
+      message: note,
+      errors: [],
+      categories: categories.map((category) => ({
+        id: category.id,
+        name: category.name,
+        status: 'PENDING' as const,
+        collected: 0,
+        gated: 0,
+        judged: 0,
+        approved: 0,
+        dropped: 0,
+        message: '待处理',
+      })),
+      started_at: new Date().toISOString(),
+      finished_at: null,
+      model: config.model,
+    };
+
+    void (async () => {
+      const errors: string[] = [];
+      const collectedItems: CrossCategorySourceItem[] = [];
+      const approvedItems: CrossCategoryApprovedItem[] = [];
+      const failureStreak = { count: 0 };
+      let gatedTotal = 0;
+      let aborted = false;
+      try {
+        const identity = await loadClientIdentity();
+        if (!identity.client_id) throw new Error(ERROR_CODES.NOT_REGISTERED);
+        await ensureFastMossRankTab(categories[0]!.id);
+
+        for (let index = 0; index < categories.length; index += 1) {
+          if (crossCategoryCancelled) throw new Error('CANCELLED');
+          const category = categories[index]!;
+          patchCrossCategory({
+            stage: 'COLLECT',
+            label: `类目采集（${index + 1}/${categories.length}）`,
+            message: category.name,
+          });
+          patchCrossCategoryCategory(category.id, {
+            status: 'COLLECT',
+            message: '正在抓取近 7 天跨境新品榜',
+          });
+          const query: RankingQuery = {
+            source: 'FASTMOSS',
+            region,
+            categoryId: category.id,
+            categoryLevel: 1,
+            categoryName: category.name,
+            sellerType: 'cross-border',
+            rankingVariant: 'news-burst',
+            rankingType: 'daily',
+            // 新品榜取滚动近 7 天，与每日选品的新品窗口一致
+            period: { type: 'daily', startDate: dateDaysAgo(7), endDate: dateDaysAgo(0) },
+            startRank: 1,
+            limit: limitPerCategory,
+            perPage: 10,
+          };
+          const result = await runRankingCollect(query, { resetCancel: false });
+          if (result.reason === 'WAITING_VERIFICATION') {
+            patchCrossCategoryCategory(category.id, {
+              status: 'FAILED',
+              message: '等待人工完成滑块验证',
+            });
+            throw new Error('FastMoss 需要人工完成滑块验证，请打开 FastMoss 页面验证后重试');
+          }
+          const failed = result.reason.startsWith('FAILED_');
+          if (failed) {
+            errors.push(`${category.name}：${result.reason}`);
+            patchCrossCategory({ failed: crossCategoryState.failed + 1 });
+          }
+          const entries: CrossCategorySourceItem[] = result.entries.map((entry) => ({
+            external_product_id: entry.external_product_id,
+            region: entry.region || region,
+            title: entry.title ?? '',
+            price:
+              typeof entry.metrics?.price === 'number' ? entry.metrics.price : undefined,
+            sales: entry.sales?.value ?? undefined,
+            rank_position: entry.rank_position,
+            image_url: entry.image_url,
+            detail_url: entry.detail_url,
+            shop_id: entry.shop?.id,
+            shop_name: entry.shop?.name,
+            category: entry.category,
+            source_category_id: category.id,
+            source_category_name: category.name,
+            product_category: entry.category ?? '',
+            snapshot_id: result.snapshotId || undefined,
+          }));
+          collectedItems.push(...entries);
+          patchCrossCategory({
+            collected: collectedItems.length,
+            message: `${category.name} 已抓取 ${entries.length} 条`,
+          });
+          patchCrossCategoryCategory(category.id, {
+            status: entries.length ? 'JUDGE' : failed ? 'FAILED' : 'DONE',
+            collected: entries.length,
+            message: entries.length
+              ? failed
+                ? `采集异常（${result.reason}），已抓 ${entries.length} 条，继续筛选`
+                : `抓取 ${entries.length} 条，开始 LLM 筛选`
+              : failed
+                ? result.reason
+                : '没有抓到条目',
+          });
+          if (!entries.length) {
+            patchCrossCategory({ done: index + 1 });
+            continue;
+          }
+          if (crossCategoryCancelled) throw new Error('CANCELLED');
+
+          patchCrossCategory({
+            stage: 'JUDGE',
+            label: `LLM 筛选（${index + 1}/${categories.length}）`,
+            message: `${category.name}：抓取 ${entries.length} 条，开始硬过滤与判断（${config.model}）`,
+          });
+          const judged = await judgeCrossCategoryItems(entries, config, {
+            minScore,
+            priceCap,
+            extraBlockKeywords: extraKeywords,
+            shouldStop: () => crossCategoryCancelled,
+            failureStreak,
+            onProgress: (text) => {
+              patchCrossCategoryCategory(category.id, { message: text });
+              patchCrossCategory({ message: `${category.name}：${text}` });
+            },
+          });
+          approvedItems.push(...judged.approved);
+          errors.push(...judged.errors);
+          gatedTotal += judged.gated;
+          patchCrossCategoryCategory(category.id, {
+            status: judged.aborted ? 'FAILED' : 'DONE',
+            collected: entries.length,
+            gated: judged.gated,
+            judged: judged.judged,
+            approved: judged.approved.length,
+            dropped: judged.dropped,
+            message: judged.aborted
+              ? 'LLM 连续失败，已中止'
+              : `${failed ? '采集异常；' : ''}过滤 ${judged.gated} 条 · 送判 ${judged.judged} 条 · 通过 ${judged.approved.length} 条`,
+          });
+          patchCrossCategory({
+            done: index + 1,
+            judged: crossCategoryState.judged + judged.judged,
+            approved: approvedItems.length,
+            message: `${category.name}：过滤 ${judged.gated} 条，送判 ${judged.judged} 条，通过 ${judged.approved.length} 条`,
+          });
+          if (judged.aborted) {
+            aborted = true;
+            break;
+          }
+          if (crossCategoryCancelled) break;
+        }
+
+        // 即使判断被取消/中止，也先保存已通过的条目，避免浪费已完成的 LLM 调用
+        if (approvedItems.length) {
+          patchCrossCategory({ stage: 'SAVE', label: '入池', message: '正在写入跨类目池' });
+          let saved = 0;
+          for (let start = 0; start < approvedItems.length; start += 100) {
+            const chunk = approvedItems.slice(start, start + 100);
+            try {
+              const res = await getApi().upsertCrossCategoryPool(
+                chunk as unknown as Record<string, unknown>[],
+              );
+              saved += res.upserted;
+              errors.push(...res.errors);
+            } catch (e) {
+              errors.push(
+                `入池第 ${start + 1}-${start + chunk.length} 条失败：${e instanceof Error ? e.message : String(e)}`,
+              );
+              patchCrossCategory({ failed: crossCategoryState.failed + 1 });
+            }
+          }
+          patchCrossCategory({ approved: saved });
+        }
+
+        if (crossCategoryCancelled) throw new Error('CANCELLED');
+        if (aborted) {
+          throw new Error('LLM 连续失败，已中止判断；已保存此前通过的结果，请检查 Ollama 后重试');
+        }
+        patchCrossCategory({
+          running: false,
+          stage: 'DONE',
+          label: '完成',
+          message: `采集 ${collectedItems.length} 条，硬门槛剔除 ${gatedTotal} 条，入池 ${crossCategoryState.approved} 条`,
+          finished_at: new Date().toISOString(),
+        });
+      } catch (e) {
+        const cancelled =
+          crossCategoryCancelled || (e instanceof Error && e.message === 'CANCELLED');
+        const text = e instanceof Error ? e.message : String(e);
+        // 中断时把仍在进行中的类目标记为取消/失败，避免 UI 停留在“抓取中/筛选中”
+        for (const row of crossCategoryState.categories) {
+          if (row.status !== 'COLLECT' && row.status !== 'JUDGE') continue;
+          patchCrossCategoryCategory(row.id, {
+            status: cancelled ? 'CANCELLED' : 'FAILED',
+            message: cancelled ? '已取消' : text,
+          });
+        }
+        patchCrossCategory({
+          running: false,
+          stage: cancelled ? 'CANCELLED' : 'FAILED',
+          label: cancelled ? '已取消' : '失败',
+          message: cancelled
+            ? `已取消；此前判定通过的 ${crossCategoryState.approved} 条已保存`
+            : text,
+          errors: cancelled ? errors : [...errors, text],
+          failed: crossCategoryState.failed + (cancelled ? 0 : 1),
+          finished_at: new Date().toISOString(),
+        });
+      }
+    })();
+
+    return crossCategoryState;
+  }
+
   /**
    * 刷新 FastMoss 榜单页，等待可能出现的滑块验证被用户完成。
    * 仅轮询页面状态，不模拟或绕过验证；超时后保留“等待验证”状态供用户重试。
@@ -2802,10 +3298,117 @@ export default defineBackground(() => {
     return created.id;
   }
 
-  /** 内容脚本就绪等待上限：扩展重载/页面刷新后 FastMoss SPA 注入需要时间 */
-  const CONTENT_SCRIPT_READY_TIMEOUT_MS = 20_000;
+  /**
+   * 确保存在一个可用于发起妙手同源请求的标签页：
+   * 优先复用商机页，其次任意妙手页；没有则后台新开商机页。
+   * 被 Chrome 丢弃（discarded）或未加载完成的标签会先恢复。
+   */
+  async function ensureErpTab(): Promise<number> {
+    const tabs = await browser.tabs.query({ url: ['https://erp.91miaoshou.com/*'] });
+    const usable = tabs.filter((tab) => tab.id != null);
+    const preferred = usable.find((tab) => (tab.url ?? '').includes('/tiktok/item/opportunity/'))
+      ?? usable[0];
+    if (preferred?.id != null) {
+      const detail = await browser.tabs.get(preferred.id).catch(() => null);
+      if (detail) {
+        if (detail.discarded) await browser.tabs.reload(preferred.id).catch(() => undefined);
+        if (detail.discarded || detail.status !== 'complete') {
+          await waitTabLoaded(preferred.id, 20_000);
+        }
+        return preferred.id;
+      }
+    }
+    const created = await browser.tabs.create({ url: MIAOSHOU_OPPORTUNITY_URL, active: false });
+    if (created.id == null) {
+      throw Object.assign(new Error('打开妙手商机页失败，请确认已登录妙手 ERP'), {
+        code: 'ERP_TAB_UNAVAILABLE',
+      });
+    }
+    await waitTabLoaded(created.id, 30_000);
+    return created.id;
+  }
 
   /**
+   * 在妙手页面内执行同源请求（scripting 注入，携带页面登录 Cookie）
+   * 标签导航/被丢弃导致注入失败时刷新标签后重试一次。
+   * @param req 请求参数
+   */
+  async function erpFetchViaTab(req: ErpBridgeRequest): Promise<ErpBridgeResult> {
+    const run = async (): Promise<ErpBridgeResult> => {
+      const tabId = await ensureErpTab();
+      const results = await browser.scripting.executeScript({
+        target: { tabId },
+        func: fetchInErpPage,
+        args: [req],
+      });
+      const result = results[0]?.result as ErpBridgeResult | undefined;
+      if (!result) throw new Error('妙手页面请求未返回结果');
+      return result;
+    };
+    try {
+      return await run();
+    } catch (firstError) {
+      const tabs = await browser.tabs
+        .query({ url: ['https://erp.91miaoshou.com/*'] })
+        .catch(() => []);
+      const tabId = tabs.find((tab) => tab.id != null)?.id;
+      if (tabId == null) throw firstError;
+      await browser.tabs.reload(tabId).catch(() => undefined);
+      await waitTabLoaded(tabId, 20_000).catch(() => undefined);
+      return run();
+    }
+  }
+
+  /** 提报结果回传队列（IndexedDB → 服务端台账，懒初始化） */
+  let submissionOutboxRef: SubmissionOutbox | null = null;
+
+  /**
+   * 妙手内部接口客户端：按写入头策略复用
+   *
+   * 1 QPS 限速器与审计缓冲挂在实例上，若每次 ERP 操作都新建实例，
+   * 连续读取不会真正限速，审计也会被逐次丢弃。
+   */
+  let miaoshouClientRegistry: ((mode: 'none' | 'replay') => MiaoshouWebClient) | null = null;
+
+  /**
+   * 取得当前策略对应的妙手客户端
+   * @param mode 写入头策略
+   */
+  function miaoshouWebClient(mode: 'none' | 'replay'): MiaoshouWebClient {
+    if (!miaoshouClientRegistry) {
+      miaoshouClientRegistry = createMiaoshouClientRegistry(
+        (policy) =>
+          new MiaoshouWebClient({
+            transport: new BackgroundBridgeTransport(erpFetchViaTab),
+            headerPolicy: policy,
+          }),
+      );
+    }
+    return miaoshouClientRegistry(mode);
+  }
+
+  /**
+   * 取得提报回传队列实例
+   */
+  function submissionOutbox(): SubmissionOutbox {
+    if (!submissionOutboxRef) {
+      submissionOutboxRef = new SubmissionOutbox({
+        store: createIndexedDbOutboxStore(),
+        send: async (items) => {
+          await getApi().upsertOpportunitySubmissionsBatch(items);
+        },
+        onError: (e) => {
+          void dlog('miaoshou', '提报台账回传失败，保留在 outbox', {
+            error: (e as Error)?.message ?? String(e),
+          });
+        },
+      });
+    }
+    return submissionOutboxRef;
+  }
+
+  /** 内容脚本就绪等待上限：扩展重载/页面刷新后 FastMoss SPA 注入需要时间 */
+  const CONTENT_SCRIPT_READY_TIMEOUT_MS = 20_000;  /**
    * 等待标签页内容脚本恢复响应：仅对「接收端不存在」重试，其他错误立即抛出。
    * 扩展重载后旧 content script 会失效，刷新后的新脚本需要时间注入，
    * 固定次数短重试会在页面加载完成前放弃并暴露底层的英文连接错误。
@@ -3310,8 +3913,12 @@ export default defineBackground(() => {
         kept.push(entry);
         continue;
       }
-      // 未能解析店铺：仅保留榜单明确标记为跨境店的条目
-      if (String(entry.raw_excerpt?.is_cross_border ?? '') === '1') kept.push(entry);
+      // 未能解析店铺：仅保留榜单明确标记为跨境店的条目，并补写 seller_type=3，
+      // 保证后续商品入库与跨类目池列表过滤口径一致（只展示跨境店）。
+      if (String(entry.raw_excerpt?.is_cross_border ?? '') === '1') {
+        entry.raw_excerpt = { ...(entry.raw_excerpt ?? {}), seller_type: 3 };
+        kept.push(entry);
+      }
     }
     // 过滤后重新编号，避免名次出现空洞
     kept.forEach((entry, index) => {
@@ -3724,6 +4331,225 @@ export default defineBackground(() => {
     };
     candidates.sort((a, b) => score(b) - score(a));
     return candidates[0] ?? null;
+  }
+
+  /**
+   * 1688 首页以图搜图：用 CDP 派发可信事件，走「写入剪贴板 → hover 相机按钮 → 粘贴 → 点搜索」。
+   * 1688 只认真实输入事件（content script 的合成事件不被接受），所以整段都在 background 用 chrome.debugger 完成。
+   */
+
+  /** 1688 首页地址（图搜入口在首页搜索框右侧的相机按钮） */
+  const IMAGE_SEARCH_1688_HOME = 'https://www.1688.com/';
+
+  /** 视口坐标点（CSS 像素） */
+  interface CdpPoint {
+    x: number;
+    y: number;
+  }
+
+  interface CdpTarget {
+    tabId: number;
+  }
+
+  /** 在页面主世界执行表达式并取回 by-value 结果；userGesture 提供瞬时用户激活（剪贴板写入需要） */
+  async function cdpEval<T = unknown>(target: CdpTarget, expression: string): Promise<T | undefined> {
+    const res = await browser.debugger.sendCommand(target, 'Runtime.evaluate', {
+      expression,
+      returnByValue: true,
+      awaitPromise: true,
+      userGesture: true,
+    });
+    return (res as { result?: { value?: T } }).result?.value;
+  }
+
+  /** 把鼠标移动到指定视口坐标（用于 hover 展开面板） */
+  async function cdpHover(target: CdpTarget, p: CdpPoint): Promise<void> {
+    await browser.debugger.sendCommand(target, 'Input.dispatchMouseEvent', {
+      type: 'mouseMoved',
+      x: p.x,
+      y: p.y,
+      button: 'none',
+    });
+  }
+
+  /** 点击指定视口坐标（可信鼠标按下/抬起） */
+  async function cdpClick(target: CdpTarget, p: CdpPoint): Promise<void> {
+    await browser.debugger.sendCommand(target, 'Input.dispatchMouseEvent', {
+      type: 'mousePressed',
+      x: p.x,
+      y: p.y,
+      button: 'left',
+      buttons: 1,
+      clickCount: 1,
+    });
+    await browser.debugger.sendCommand(target, 'Input.dispatchMouseEvent', {
+      type: 'mouseReleased',
+      x: p.x,
+      y: p.y,
+      button: 'left',
+      buttons: 0,
+      clickCount: 1,
+    });
+  }
+
+  /** 派发粘贴快捷键（Mac 用 Cmd+V，其余用 Ctrl+V） */
+  async function cdpPaste(target: CdpTarget, isMac: boolean): Promise<void> {
+    const key = {
+      key: 'v',
+      code: 'KeyV',
+      windowsVirtualKeyCode: 86,
+      nativeVirtualKeyCode: isMac ? 9 : 86,
+      modifiers: isMac ? 4 : 2, // 4=Meta(Cmd)，2=Ctrl
+    };
+    await browser.debugger.sendCommand(target, 'Input.dispatchKeyEvent', {
+      type: 'keyDown',
+      ...key,
+    });
+    await browser.debugger.sendCommand(target, 'Input.dispatchKeyEvent', {
+      type: 'keyUp',
+      ...key,
+    });
+  }
+
+  /**
+   * 在 1688 首页完成一次以图搜图（CDP 可信事件整段执行）
+   * @param tabId 已打开的 1688 首页标签
+   * @param contentBase64 图片字节 base64
+   * @param mime 图片 mime
+   * @returns 诊断信息字符串（便于排查页面改版）
+   */
+  async function run1688ImageSearch(
+    tabId: number,
+    contentBase64: string,
+    mime: string,
+  ): Promise<string> {
+    const target: CdpTarget = { tabId };
+    const { os } = await browser.runtime.getPlatformInfo();
+    const isMac = os === 'mac';
+
+    await browser.debugger.attach(target, '1.3');
+    try {
+      // 1) 图片写入系统剪贴板（页面主世界，userGesture 提供瞬时激活）
+      const clip = await cdpEval<{ ok: boolean; error?: string }>(
+        target,
+        `(async () => {
+          try {
+            const b64 = ${JSON.stringify(contentBase64)};
+            const mime = ${JSON.stringify(mime)};
+            const bin = atob(b64);
+            const bytes = new Uint8Array(bin.length);
+            for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+            const blob = new Blob([bytes], { type: mime });
+            await navigator.clipboard.write([new ClipboardItem({ [mime]: blob })]);
+            return { ok: true };
+          } catch (e) {
+            return { ok: false, error: String(e) };
+          }
+        })()`,
+      );
+      if (!clip?.ok) {
+        throw new Error(`剪贴板写入失败：${clip?.error ?? '未知原因'}`);
+      }
+
+      // 2) 发现搜索框 / 相机按钮（页面可能改版，best-effort）
+      const points = await cdpEval<{
+        input: CdpPoint | null;
+        camera: CdpPoint | null;
+      }>(
+        target,
+        `(() => {
+          const vis = (el) => {
+            if (!el || !el.isConnected) return false;
+            const r = el.getBoundingClientRect();
+            if (r.width < 16 || r.height < 12) return false;
+            const s = getComputedStyle(el);
+            return s.display !== 'none' && s.visibility !== 'hidden' && Number(s.opacity) > 0.05;
+          };
+          const center = (el) => {
+            const r = el.getBoundingClientRect();
+            return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+          };
+          const clsOf = (el) => (typeof el.getAttribute === 'function' ? (el.getAttribute('class') || '') : '');
+
+          let input = null;
+          let maxArea = 0;
+          document.querySelectorAll('input, textarea').forEach((el) => {
+            if (!vis(el)) return;
+            const r = el.getBoundingClientRect();
+            const a = r.width * r.height;
+            if (a > maxArea) { maxArea = a; input = el; }
+          });
+
+          const kw = /camera|img[-_]?search|image[-_]?search|upload|\\u4ee5\\u56fe|\\u641c\\u56fe|\\u76f8\\u673a|\\u62cd\\u7167/i;
+          let camera = null;
+          const nodes = Array.from(document.querySelectorAll('button, a, [role="button"], i, span, div'));
+          for (const el of nodes) {
+            if (!vis(el)) continue;
+            const hay = clsOf(el) + ' ' + (el.id || '') + ' ' + (el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('title') || '');
+            if (kw.test(hay)) { camera = el; break; }
+          }
+
+          return { input: input ? center(input) : null, camera: camera ? center(camera) : null };
+        })()`,
+      );
+
+      // 3) hover 相机按钮，展开「以图搜图」面板
+      if (points?.camera) {
+        await cdpHover(target, points.camera);
+        await new Promise((r) => setTimeout(r, 600));
+      }
+
+      // 4) 聚焦搜索框（面板展开后输入框仍是粘贴目标），然后粘贴
+      if (points?.input) {
+        await cdpClick(target, points.input);
+        await new Promise((r) => setTimeout(r, 300));
+      }
+      await cdpPaste(target, isMac);
+      await new Promise((r) => setTimeout(r, 800));
+
+      // 5) 点击搜索 / 搜同款按钮（可信点击）
+      const searchPoint = await cdpEval<CdpPoint | null>(
+        target,
+        `(() => {
+          const texts = ['搜索', '搜同款', '找相似', '找同款', '确定', '确认', '开始搜索'];
+          const vis = (el) => {
+            if (!el || !el.isConnected) return false;
+            const r = el.getBoundingClientRect();
+            if (r.width < 16 || r.height < 12) return false;
+            const s = getComputedStyle(el);
+            return s.display !== 'none' && s.visibility !== 'hidden' && Number(s.opacity) > 0.05;
+          };
+          const norm = (s) => (s || '').replace(/\\s+/g, '');
+          let found = null;
+          const nodes = Array.from(document.querySelectorAll('button, a, [role="button"], div, span'));
+          for (const el of nodes) {
+            if (!vis(el)) continue;
+            const t = norm(el.textContent);
+            if (!t || t.length > 12) continue;
+            if (!texts.some((x) => t === x || t.indexOf(x) === 0)) continue;
+            if (Array.from(el.children).some((c) => texts.includes(norm(c.textContent)))) continue;
+            found = el;
+            break;
+          }
+          if (!found) return null;
+          const r = found.getBoundingClientRect();
+          return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+        })()`,
+      );
+      if (searchPoint) {
+        await cdpClick(target, searchPoint);
+        await new Promise((r) => setTimeout(r, 500));
+      }
+
+      return JSON.stringify({
+        os,
+        input: points?.input ?? null,
+        camera: points?.camera ?? null,
+        clicked: Boolean(searchPoint),
+      });
+    } finally {
+      await browser.debugger.detach(target).catch(() => undefined);
+    }
   }
 
   // ---------------- 消息路由 ----------------
@@ -4403,6 +5229,10 @@ export default defineBackground(() => {
         const before = (await outboxPending()).length;
         await syncOutbox();
         const remaining = (await outboxPending()).length;
+        // 提报结果 outbox 同一入口补发，失败不影响采集 outbox 的统计
+        await submissionOutbox()
+          .flush()
+          .catch(() => undefined);
         return { synced: Math.max(0, before - remaining), remaining };
       }),
       'env.check': wrapHandler<'env.check'>(async () => envCheck()),
@@ -4416,6 +5246,39 @@ export default defineBackground(() => {
       'widget.openDashboard': wrapHandler<'widget.openDashboard'>(async () => {
         await openManagerPage();
         return { opened: true as const };
+      }),
+      'tabs.open': wrapHandler<'tabs.open'>(async (payload) => {
+        const url = payload.url?.trim();
+        if (!url || !/^https?:\/\//i.test(url)) throw new Error('仅支持 http(s) 链接');
+        await browser.tabs.create({ url });
+        return { opened: true as const };
+      }),
+      'imageSearch1688.open': wrapHandler<'imageSearch1688.open'>(async (payload) => {
+        const url = payload.image_url?.trim();
+        if (!url || !/^https?:\/\//i.test(url)) throw new Error('图片地址不支持 1688 搜图');
+        const resp = await fetch(url, { credentials: 'omit', cache: 'no-store' });
+        if (!resp.ok) throw new Error(`图片下载失败(${resp.status})`);
+        const bytes = new Uint8Array(await resp.arrayBuffer());
+        if (!bytes.length) throw new Error('图片内容为空');
+        const mime = sniffImageSearchMime(bytes);
+        if (!mime) throw new Error('图片格式不支持，1688 仅接受 JPG、PNG、BMP、WEBP');
+        const contentBase64 = bytesToBase64(bytes);
+
+        // 打开首页（前台，后台标签可能被冻结导致脚本/事件不生效）
+        const created = await browser.tabs.create({ url: IMAGE_SEARCH_1688_HOME, active: true });
+        if (created.id == null) throw new Error('打开 1688 首页失败');
+        const tabId = created.id;
+        await waitTabLoaded(tabId, 30_000);
+
+        const diag = await run1688ImageSearch(tabId, contentBase64, mime).catch(async (e) => {
+          await dlog('background', '1688 以图搜图失败', {
+            tabId,
+            error: e instanceof Error ? e.message : String(e),
+          });
+          throw e;
+        });
+        await dlog('background', '1688 以图搜图', { tabId, diag });
+        return { tab_id: tabId };
       }),
       'widget.locateWorkerTab': wrapHandler<'widget.locateWorkerTab'>(async () => {
         const tabId = await storageGet('worker_tab_id');
@@ -4506,7 +5369,53 @@ export default defineBackground(() => {
         await stopForRegionUnavailable(payload.evidence);
         return { ack: true as const };
       }),
-      // ---- 妙手商机提报（content script 负责同源接口，background 负责落库/聚类/LLM）----
+      // ---- 妙手商机提报（管理台页面发起，background 注入妙手页面完成同源请求）----
+      'miaoshou.erp': wrapHandler<'miaoshou.erp'>(async (payload) => {
+        const role = await storageGet('identity_role');
+        if (role !== 'ADMIN') {
+          throw Object.assign(new Error('仅管理员可使用商机提报'), { code: 'FORBIDDEN' });
+        }
+        const opportunityConfig = await storageGet('opportunity_config');
+        // 真实提报必须显式开启 live；默认/异常配置一律拦住，避免误提交
+        if (payload.op === 'submit' && resolveSubmitMode(opportunityConfig) !== 'live') {
+          throw Object.assign(new Error('当前不是 live 模式，已拦截真实提报'), {
+            code: 'FORBIDDEN',
+          });
+        }
+        const client = miaoshouWebClient(opportunityConfig.headerPolicy ?? 'none');
+        const deps: ErpOpsDeps = {
+          client,
+          productFetchDeps: {
+            fetchImpl: createErpFetch(erpFetchViaTab),
+            openApi: await loadMiaoshouOpenApiConfig(),
+          },
+          claims: new SubmissionClaims(createStorageClaimStore(browser.storage.local)),
+          readSyncState: (shopId) => getShopSyncState(shopId),
+          replaceProducts: (shopId, items, site) => replaceShopProducts(shopId, items, site),
+          productStats: (shopId) => shopProductsStats(shopId),
+        };
+        return runErpOp(payload.op as ErpOp, payload.params as never, deps);
+      }),
+      // ---- 妙手开放平台 AppKey 连通性测试（不回落页面桥，便于设置页判断配置是否有效）----
+      'miaoshou.testOpenApi': wrapHandler<'miaoshou.testOpenApi'>(async () => {
+        const config = await loadMiaoshouOpenApiConfig();
+        if (!config.app_key.trim() || !config.app_secret.trim()) {
+          throw Object.assign(new Error('请先在设置页填写妙手 AppKey/AppSecret'), {
+            code: 'BAD_PARAM',
+          });
+        }
+        const shops = await fetchSupportShops({
+          openApi: config,
+          timeoutMs: config.timeout_ms,
+        });
+        return {
+          shops: shops.length,
+          sample: shops
+            .slice(0, 5)
+            .map((s) => ({ shopId: s.shopId, shopName: s.shopName, site: s.site })),
+        };
+      }),
+      // ---- 妙手商机提报本地库（仅 background 读写 IndexedDB/chrome.storage）----
       'shopProducts.replace': wrapHandler<'shopProducts.replace'>(async (payload) => {
         const counts = await replaceShopProducts(payload.shopId, payload.items, payload.site);
         void dlog('miaoshou', '店铺商品库已更新', { shopId: payload.shopId, ...counts });
@@ -4545,12 +5454,18 @@ export default defineBackground(() => {
         };
       }),
       'opportunity.matchCandidates': wrapHandler<'opportunity.matchCandidates'>(async (payload) => {
-        const llm = await storageGet('llm_config');
+        const llm = await resolveOpportunityChatLlm();
         const candidates = payload.candidates ?? [];
-        // 分数缓存：同一 (商机, 商品) 7 天内复用，避免试运行后正式跑重复调用 LLM
+        // 缓存作用域 = 模型 + 提示词版本：切换模型或调整打分规则后旧分自动失效
+        const cacheScope = `${llm.model}|${SCORE_PROMPT_VERSION}`;
+        // 分数缓存：同一作用域下复用，避免试运行后正式跑重复调用 LLM
         const cached = new Map<string, { score: number; evidence: string; reason: string }>();
         for (const candidate of candidates) {
-          const hit = await readScoreCache(payload.opportunity.id, candidate.id).catch(() => null);
+          const hit = await readScoreCache(
+            payload.opportunity.id,
+            candidate.id,
+            cacheScope,
+          ).catch(() => null);
           if (hit) cached.set(candidate.id, hit);
         }
         if (candidates.length && cached.size === candidates.length) {
@@ -4580,15 +5495,23 @@ export default defineBackground(() => {
           minScore: payload.minScore ?? 60,
           pick: payload.pick ?? 5,
         });
-        // 只缓存正常 LLM 结果，降级分不缓存（否则词法结果会被冻结 7 天）
+        // 只缓存正常 LLM 结果，降级分不缓存（否则词法结果会被冻结）
         if (!result.degraded) {
           for (const item of result.scores) {
             if (item.score <= 0) continue;
-            await writeScoreCache(payload.opportunity.id, item.id, {
-              score: item.score,
-              evidence: item.evidence,
-              reason: item.reason,
-            }).catch(() => undefined);
+            // 高分缓存 7 天；中低分（含被复核压分）只缓存 24h，避免长期冻结
+            const ttlMs =
+              item.score >= DEFAULT_SUBMIT_MIN_SCORE ? SCORE_TTL_HIGH_MS : SCORE_TTL_LOW_MS;
+            await writeScoreCache(
+              payload.opportunity.id,
+              item.id,
+              {
+                score: item.score,
+                evidence: item.evidence,
+                reason: item.reason,
+              },
+              { scope: cacheScope, ttlMs },
+            ).catch(() => undefined);
           }
         }
         return result;
@@ -4598,16 +5521,233 @@ export default defineBackground(() => {
         return testLlm({ ...base, ...(payload?.config ?? {}) });
       }),
       'opportunity.saveSubmissions': wrapHandler<'opportunity.saveSubmissions'>(async (payload) => {
-        for (const record of payload?.records ?? []) await appendSubmissionLedger(record);
-        return { saved: payload?.records?.length ?? 0 };
+        const records = payload?.records ?? [];
+        for (const record of records) await appendSubmissionLedger(record);
+        // 台账先落本地 outbox，再异步回传服务端；失败留在队列下次补发
+        if (records.length) {
+          await submissionOutbox()
+            .enqueue(records.map(toOutboxItem))
+            .catch(() => undefined);
+          void submissionOutbox()
+            .flush()
+            .catch(() => undefined);
+        }
+        return { saved: records.length };
+      }),
+      'opportunity.reconcileSubmissions': wrapHandler<'opportunity.reconcileSubmissions'>(
+        async (payload) => {
+          const merged = await mergeSubmissionLedger(payload?.records ?? []);
+          return { merged };
+        },
+      ),
+      'opportunity.schedule': wrapHandler<'opportunity.schedule'>(async (payload) => {
+        const schedule = normalizeOpportunitySchedule(payload?.schedule);
+        await storageSet('opportunity_schedule', schedule);
+        await syncOpportunityAlarm('message');
+        return {
+          schedule,
+          next_run_at: schedule.enabled ? Date.now() + schedule.intervalMinutes * 60_000 : null,
+        };
       }),
       'opportunity.submittedPairs': wrapHandler<'opportunity.submittedPairs'>(async (payload) => {
         const hours = payload?.withinHours ?? 24;
         return { pairs: [...(await recentSubmittedPairs(hours * 3_600_000))] };
       }),
+      'opportunity.submittedWords': wrapHandler<'opportunity.submittedWords'>(async (payload) => {
+        const hours = payload?.withinHours ?? 48;
+        return { words: await skippedOpportunityWords(payload.shopId, hours * 3_600_000) };
+      }),
+      'opportunity.saveWords': wrapHandler<'opportunity.saveWords'>(async (payload) => {
+        await markOpportunityWords(payload?.records ?? []);
+        return { saved: payload?.records?.length ?? 0 };
+      }),
+      'productLocalize.run': wrapHandler<'productLocalize.run'>(async (payload) => {
+        const input = payload?.input;
+        if (!input || !input.title.trim()) throw new Error('缺少商品标题');
+        const base = await storageGet('llm_config');
+        // 本地化翻译使用独立配置：协议/地址/Key/模型/温度/超时/提示词均可覆盖
+        const localize = await loadLocalizationConfig();
+        const isOpenAI = localize.api_mode === 'openai';
+        const baseUrl =
+          localize.base_url.trim() ||
+          (isOpenAI ? DEFAULT_LOCALIZATION_LLM_CONFIG.base_url : base.base_url);
+        // 未指定模型时：Ollama 自动挑本机模型，OpenAI 兼容接口用默认模型
+        let model = localize.model.trim();
+        if (!model && !isOpenAI) {
+          model = base.model;
+          try {
+            const models = await listOllamaModels(baseUrl);
+            model = chooseCrossCategoryModel(models, base.model).model;
+          } catch {
+            // 读取模型列表失败不阻断，继续用配置模型
+          }
+        }
+        if (!model) model = DEFAULT_LOCALIZATION_LLM_CONFIG.model;
+        const numPredict = Math.max(256, Math.floor(localize.num_predict || 3200));
+        const temperature = Math.min(2, Math.max(0, localize.temperature));
+        const timeout = Math.max(5_000, localize.timeout_ms || base.timeout_ms);
+        const messages = buildLocalizationMessages(input, {
+          systemPrompt: localize.system_prompt,
+          userPromptTemplate: localize.user_prompt_template,
+        });
+        const payloadJson = isOpenAI
+          ? await chatJsonOpenAI(
+              { base_url: baseUrl, api_key: localize.api_key, model, timeout_ms: timeout },
+              messages,
+              numPredict,
+              { temperature },
+            )
+          : await chatJson(
+              { base_url: baseUrl, model, embed_model: base.embed_model, timeout_ms: timeout },
+              messages,
+              numPredict,
+              { temperature },
+            );
+        const parsed = parseLocalizationPayload(payloadJson);
+        // 词典优先：常规 SKU 值/属性名确定性覆盖，LLM 仅补未命中项
+        const dict = applySkuDictionary(input.sku);
+        const merged = mergeSkuMappings(dict, parsed.sku);
+        // 同值多译时从扁平表移除，仅按维度映射，并给出结构化警告
+        const resolved = resolveSkuMappingConflicts(merged);
+        // 术语沉淀：累积维度/原值/译文，供后续汇总成词库
+        await recordSkuTerms(input.sku, dict.value_mapping, resolved.mappings.value_mapping).catch(() => 0);
+        // 翻译历史：记录本次标题对照与 SKU 术语，便于溯源与后续提炼
+        await appendLocalizationHistory({
+          url: input.url ?? '',
+          titleZh: input.title,
+          titleEs: parsed.content['es-MX'].title,
+          termCount: input.sku.length,
+          terms: buildSkuTerms(
+            input.sku,
+            resolved.mappings.value_mapping,
+            resolved.mappings.value_mapping_by_attribute,
+          ),
+          warnings: [...parsed.warnings, ...resolved.warnings],
+        }).catch(() => undefined);
+        return {
+          content: parsed.content,
+          sku: {
+            attribute_mapping: resolved.mappings.attribute_mapping,
+            value_mapping: resolved.mappings.value_mapping,
+            value_mapping_by_attribute: resolved.mappings.value_mapping_by_attribute,
+            items: translateSkuItems(
+              input.sku,
+              resolved.mappings.attribute_mapping,
+              resolved.mappings.value_mapping,
+              resolved.mappings.value_mapping_by_attribute,
+            ),
+          },
+          warnings: [...parsed.warnings, ...resolved.warnings],
+        };
+      }),
+      'productLocalize.test': wrapHandler<'productLocalize.test'>(async () => {
+        const localize = await loadLocalizationConfig();
+        const t0 = Date.now();
+        try {
+          if (localize.api_mode === 'openai') {
+            const baseUrl = (
+              localize.base_url.trim() || DEFAULT_LOCALIZATION_LLM_CONFIG.base_url
+            ).replace(/\/$/, '');
+            const headers: Record<string, string> = {};
+            if (localize.api_key.trim()) headers.Authorization = `Bearer ${localize.api_key.trim()}`;
+            const controller = new AbortController();
+            const timer = setTimeout(() => controller.abort(), 15_000);
+            const res = await fetch(`${baseUrl}/models`, { headers, signal: controller.signal })
+              .finally(() => clearTimeout(timer));
+            if (!res.ok) throw new Error(`HTTP ${res.status}`);
+            const data = (await res.json()) as { data?: { id?: string }[] };
+            const names = (data.data ?? []).map((m) => m.id ?? '').filter(Boolean);
+            const wanted = localize.model.trim() || 'auto';
+            if (names.length && !names.includes(wanted)) {
+              return {
+                connected: false,
+                model: wanted,
+                ms: Date.now() - t0,
+                error: `模型不存在：${wanted}`,
+              };
+            }
+            return { connected: true, model: wanted, ms: Date.now() - t0 };
+          }
+          const base = await storageGet('llm_config');
+          const baseUrl = localize.base_url.trim() || base.base_url;
+          let model = localize.model.trim() || base.model;
+          if (!localize.model.trim()) {
+            try {
+              const models = await listOllamaModels(baseUrl);
+              model = chooseCrossCategoryModel(models, base.model).model;
+            } catch {
+              // 读不到模型列表时用配置模型继续测试
+            }
+          }
+          return await testLlm({ ...base, base_url: baseUrl, model });
+        } catch (e) {
+          return {
+            connected: false,
+            model: localize.model.trim(),
+            ms: Date.now() - t0,
+            error: (e as Error).message || '连接失败',
+          };
+        }
+      }),
+      'categoryFit.run': wrapHandler<'categoryFit.run'>(async (payload) => {
+        const input = payload?.input;
+        if (!input || !input.title.trim()) throw new Error('缺少商品标题');
+        // 类目已在允许清单内：直接返回匹配，不消耗模型
+        const { matched, currentLeaf } = detectCategoryMismatch(input.currentPath ?? []);
+        if (matched) {
+          return { matched, currentLeaf, recommendation: null, warnings: [] };
+        }
+        const base = await storageGet('llm_config');
+        let model = base.model;
+        try {
+          const models = await listOllamaModels(base.base_url);
+          model = chooseCrossCategoryModel(models, base.model).model;
+        } catch {
+          // 读取模型列表失败不阻断，继续用配置模型
+        }
+        const payloadJson = await chatJson({ ...base, model }, buildCategoryFitMessages(input), 800);
+        const parsed = parseCategoryFitPayload(payloadJson);
+        return {
+          matched,
+          currentLeaf,
+          recommendation: parsed.recommendation,
+          warnings: parsed.warnings,
+        };
+      }),
+      // ---- 商品图 AI 重新生成：提交后异步排队，结果由页面侧确认后再替换 ----
+      'imageGen.submit': wrapHandler<'imageGen.submit'>(async (payload) => ({
+        task: await submitImageGenTask(payload),
+      })),
+      'imageGen.list': wrapHandler<'imageGen.list'>(async (payload) => ({
+        tasks: await listImageGenTasks(payload?.page_url),
+      })),
+      'imageGen.result': wrapHandler<'imageGen.result'>(async (payload) => {
+        const record = await getImageGenResult(payload?.id ?? '');
+        return record ? { mime: record.mime, base64: record.base64 } : null;
+      }),
+      'imageGen.cancel': wrapHandler<'imageGen.cancel'>(async (payload) => {
+        await cancelImageGenTask(payload?.id ?? '');
+        return { ok: true as const };
+      }),
+      'imageGen.remove': wrapHandler<'imageGen.remove'>(async (payload) => {
+        await removeImageGenTask(payload?.id ?? '');
+        return { ok: true as const };
+      }),
+      'imageGen.fetchImage': wrapHandler<'imageGen.fetchImage'>(async (payload) => {
+        const ref = await fetchImageReference(payload?.url ?? '');
+        return { data_url: `data:${ref.mime};base64,${ref.base64}` };
+      }),
+      'imageGen.config.get': wrapHandler<'imageGen.config.get'>(async () => loadImageGenConfig()),
+      'imageGen.config.set': wrapHandler<'imageGen.config.set'>(async (payload) => {
+        const config = { ...(await loadImageGenConfig()), ...payload };
+        await storageSet('image_gen_config', config);
+        return config;
+      }),
+      'imageGen.test': wrapHandler<'imageGen.test'>(async () =>
+        testImageProvider(await loadImageGenConfig()),
+      ),
       // background → content script 的消息不会在 background 收到；占位返回错误
-      'echotik.checkLogin': notHere(),
-      'echotik.readPageSelection': notHere(),
+      'echotik.checkLogin': notHere(),      'echotik.readPageSelection': notHere(),
       'echotik.fetchApi': notHere(),
       'tiktok.probe': notHere(),
       'tiktok.detectMiaoshou': notHere(),
@@ -4684,13 +5824,68 @@ export default defineBackground(() => {
         patchPipeline({ message: '正在取消…' });
         return pipelineState;
       }),
-      // ---- 商机中心（紫鸟 CDP，扩展侧执行）----
-      'market.cdpTest': wrapHandler<'market.cdpTest'>(async (payload) => {
-        const endpoint =
-          (payload as { endpoint?: string } | undefined)?.endpoint ??
-          (await storageGet('market_cdp_endpoint'));
-        return testMarketCdp(endpoint);
+      'crossCategory.run': wrapHandler<'crossCategory.run'>(async (payload) =>
+        runCrossCategory(payload),
+      ),
+      'crossCategory.progress': wrapHandler<'crossCategory.progress'>(async () => crossCategoryState),
+      'crossCategory.cancel': wrapHandler<'crossCategory.cancel'>(async () => {
+        crossCategoryCancelled = true;
+        // 正在抓榜时复用榜单取消标记，避免等完当前类目
+        if (crossCategoryState.running) rankingCancelled = true;
+        patchCrossCategory({ message: '正在取消…' });
+        return crossCategoryState;
       }),
+      'crossCategory.models': wrapHandler<'crossCategory.models'>(async () => {
+        const base = await storageGet('llm_config');
+        try {
+          const models = await listOllamaModels(base.base_url);
+          const choice = chooseCrossCategoryModel(models, base.model);
+          return {
+            models: choice.models,
+            model: choice.model,
+            preferred: choice.preferred,
+            note: choice.note,
+          };
+        } catch (e) {
+          return {
+            models: [] as string[],
+            model: base.model,
+            preferred: false,
+            note: `读取本地模型列表失败：${e instanceof Error ? e.message : String(e)}`,
+          };
+        }
+      }),
+      'crossCategory.listPool': wrapHandler<'crossCategory.listPool'>(async (payload) =>
+        getApi().listCrossCategoryPool(
+          (payload ?? {}) as {
+            scene?: string;
+            source_category?: string;
+            min_score?: number;
+            keyword?: string;
+            region?: string;
+            page?: number;
+            per_page?: number;
+          },
+        ),
+      ),
+      'crossCategory.listPoolIds': wrapHandler<'crossCategory.listPoolIds'>(async (payload) =>
+        getApi().listCrossCategoryPoolIds(
+          (payload ?? {}) as {
+            scene?: string;
+            source_category?: string;
+            min_score?: number;
+            keyword?: string;
+            region?: string;
+          },
+        ),
+      ),
+      'crossCategory.deletePoolItem': wrapHandler<'crossCategory.deletePoolItem'>(async (payload) =>
+        getApi().deleteCrossCategoryPoolItem(payload.pool_id),
+      ),
+      'crossCategory.createBatch': wrapHandler<'crossCategory.createBatch'>(async (payload) =>
+        createBatchFromPool(payload.product_ids),
+      ),
+      // ---- 商机中心（妙手接口，扩展侧执行）----
       'market.sync': wrapHandler<'market.sync'>(async (payload) =>
         syncMarketOpportunity((payload ?? {}) as { region?: string; max_pages?: number }),
       ),
@@ -4711,6 +5906,66 @@ export default defineBackground(() => {
   }
 
   /**
+   * 按存储中的定时配置创建/清理商机试运行 alarm
+   * @param reason 触发来源（仅用于排查日志）
+   */
+  async function syncOpportunityAlarm(reason: string): Promise<void> {
+    const schedule = normalizeOpportunitySchedule(
+      await storageGet('opportunity_schedule').catch(() => null),
+    );
+    if (schedule.enabled) {
+      await browser.alarms.create(OPPORTUNITY_AUTO_ALARM, {
+        periodInMinutes: schedule.intervalMinutes,
+      });
+      await dlog('opportunity', 'scheduleAlarm', { reason, interval: schedule.intervalMinutes });
+    } else {
+      await browser.alarms.clear(OPPORTUNITY_AUTO_ALARM).catch(() => false);
+    }
+  }
+
+  /**
+   * 定时 alarm 触发：满足条件时记录触发时间并打开管理台（autorun=1）
+   * 真实提报仍需人工确认；页面加载后会强制 dry-run 启动
+   */
+  async function handleOpportunityAutoRunAlarm(): Promise<void> {
+    const [rawSchedule, runState] = await Promise.all([
+      storageGet('opportunity_schedule').catch(() => null),
+      storageGet('opportunity_run_state').catch(() => null),
+    ]);
+    const schedule = normalizeOpportunitySchedule(rawSchedule);
+    const decision = decideOpportunityAutoRun({ schedule, runState, now: Date.now() });
+    if (!decision.trigger) {
+      await dlog('opportunity', 'scheduleSkip', { reason: decision.reason });
+      return;
+    }
+    const at = Date.now();
+    await storageSet('opportunity_schedule', {
+      ...schedule,
+      last_triggered_at: at,
+      last_result: { at, status: 'started', message: '已打开管理台，等待页面启动试运行' },
+    });
+    await openManagerPageForAutoRun().catch((e) =>
+      dlog('opportunity', 'scheduleOpenFailed', { error: String(e) }),
+    );
+  }
+
+  /**
+   * 打开/刷新管理台并带上 autorun=1（不抢占焦点）
+   * 已打开则直接导航刷新，让页面按查询参数自动开跑
+   */
+  async function openManagerPageForAutoRun(): Promise<void> {
+    const url = browser.runtime.getURL('/manager.html');
+    const autorunUrl = `${url}?autorun=1&t=${Date.now()}`;
+    const tabs = await browser.tabs.query({ url: `${url}*` }).catch(() => []);
+    const existing = tabs[0];
+    if (existing?.id != null) {
+      await browser.tabs.update(existing.id, { url: autorunUrl });
+      return;
+    }
+    await browser.windows.create({ url: autorunUrl, type: 'popup', focused: false });
+  }
+
+  /**
    * 打开管理台：独立扩展页面（独立窗口），不叠加在任何网页上
    * 若已存在管理台窗口则聚焦复用，避免重复打开
    */
@@ -4718,21 +5973,17 @@ export default defineBackground(() => {
     const url = browser.runtime.getURL('/manager.html');
     const tabs = await browser.tabs.query({ url: `${url}*` }).catch(() => []);
     const existing = tabs[0];
-    if (existing?.id != null) {
-      await browser.tabs.update(existing.id, { active: true });
-      if (existing.windowId != null) {
-        await browser.windows.update(existing.windowId, { focused: true });
-      }
-      return;
-    }
-    // 管理台初始高度占满当前显示器的可用工作区（自动避开系统菜单栏、Dock/任务栏）。
-    // 宽度仍保持桌面工作区尺寸并居中，避免表格被过度拉宽。
-    const [lastWindow, displays] = await Promise.all([
-      browser.windows.getLastFocused().catch(() => null),
+    // 以管理台所在窗口（不存在则取最近窗口）定位所在显示器，窗口按可用工作区铺满（宽度 100%）
+    const existingWindow =
+      existing?.windowId != null
+        ? await browser.windows.get(existing.windowId).catch(() => null)
+        : null;
+    const [anchorWindow, displays] = await Promise.all([
+      existingWindow ? Promise.resolve(existingWindow) : browser.windows.getLastFocused().catch(() => null),
       browser.system.display.getInfo().catch(() => []),
     ]);
-    const windowCenterX = (lastWindow?.left ?? 0) + (lastWindow?.width ?? 0) / 2;
-    const windowCenterY = (lastWindow?.top ?? 0) + (lastWindow?.height ?? 0) / 2;
+    const windowCenterX = (anchorWindow?.left ?? 0) + (anchorWindow?.width ?? 0) / 2;
+    const windowCenterY = (anchorWindow?.top ?? 0) + (anchorWindow?.height ?? 0) / 2;
     const display = displays.find(({ workArea }) =>
       windowCenterX >= workArea.left
       && windowCenterX < workArea.left + workArea.width
@@ -4740,14 +5991,20 @@ export default defineBackground(() => {
       && windowCenterY < workArea.top + workArea.height,
     ) ?? displays.find(({ isPrimary }) => isPrimary) ?? displays[0];
     const workArea = display?.workArea;
-    const width = Math.min(1080, workArea?.width ?? 1080);
+    const bounds = workArea
+      ? { left: workArea.left, top: workArea.top, width: workArea.width, height: workArea.height }
+      : {};
+    if (existing?.id != null) {
+      await browser.tabs.update(existing.id, { active: true });
+      if (existing.windowId != null) {
+        await browser.windows.update(existing.windowId, { focused: true, ...bounds }).catch(() => undefined);
+      }
+      return;
+    }
     await browser.windows.create({
       url,
       type: 'popup',
-      width,
-      height: workArea?.height ?? 860,
-      left: workArea ? workArea.left + Math.max(0, Math.round((workArea.width - width) / 2)) : undefined,
-      top: workArea?.top,
+      ...bounds,
     });
   }
 

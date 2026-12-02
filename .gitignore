@@ -18,6 +18,8 @@ server/data/collected_images/
 .env
 .env.local
 server/.key
+# 认证激活码清单（含账号凭证，禁止提交）
+认证激活码.md
 
 # 系统与编辑器
 .DS_Store

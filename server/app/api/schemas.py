@@ -17,6 +17,7 @@ from app.models import (
     CollectionTask,
     CollectorClient,
     ClientSetting,
+    CrossCategoryCandidate,
     MarketHighPotentialItem,
     MarketHotProductItem,
     MarketKeywordItem,
@@ -349,6 +350,38 @@ class QueueGenerateRequest(BaseModel):
 
     queue_date: str | None = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
     p0_limit: int | None = Field(default=None, ge=1, le=100)
+
+
+# ---------- 跨类目选品池 ----------
+
+
+class CrossCategoryPoolItemIn(BaseModel):
+    """跨类目池单条入池数据（LLM 判定通过的轻小件）。"""
+
+    external_product_id: str = Field(min_length=1, max_length=64)
+    region: str = Field(default="MX", max_length=16)
+    title: str = Field(default="", max_length=512)
+    shop_id: str = Field(default="", max_length=64)
+    shop_name: str = Field(default="", max_length=256)
+    image_url: str = Field(default="", max_length=1024)
+    detail_url: str = Field(default="", max_length=1024)
+    source_category_id: str = Field(default="", max_length=64)
+    source_category_name: str = Field(default="", max_length=128)
+    product_category: str = Field(default="", max_length=512)
+    scenes: list[str] = Field(default_factory=list, max_length=7)
+    light_small: bool = True
+    score: int = Field(default=0, ge=0, le=100)
+    reason: str = Field(default="", max_length=256)
+    price: float | None = None
+    sales: int | None = None
+    rank_position: int | None = None
+    snapshot_id: str | None = Field(default=None, max_length=64)
+
+
+class CrossCategoryPoolUpsertRequest(BaseModel):
+    """跨类目池批量入池（单批上限 200 条）。"""
+
+    items: list[CrossCategoryPoolItemIn] = Field(default_factory=list, max_length=200)
 
 
 # ---------- 商机中心（热词 / 高潜力商品 / 热销商品） ----------
@@ -844,6 +877,35 @@ def candidate_out(c: CandidateProduct, product: Product | None = None) -> dict:
         "final_score": c.final_score,
         "backfilled": bool(c.backfilled),
         "entered_at": dt(c.entered_at),
+    }
+    if product is not None:
+        data["product"] = product_out(product)
+    return data
+
+
+# ---------- 跨类目选品池序列化 ----------
+
+
+def cross_category_out(c: CrossCategoryCandidate, product: Product | None = None) -> dict:
+    """序列化跨类目池条目（可选携带商品信息）。"""
+    data = {
+        "pool_id": c.pool_id,
+        "client_id": c.client_id,
+        "product_id": c.product_id,
+        "source_category_id": c.source_category_id,
+        "source_category_name": c.source_category_name,
+        "product_category": c.product_category,
+        "scenes": c.scenes_json or [],
+        "light_small": bool(c.light_small),
+        "score": c.score,
+        "reason": c.reason,
+        "price": c.price,
+        "sales": c.sales,
+        "rank_position": c.rank_position,
+        "snapshot_id": c.snapshot_id,
+        "judged_at": dt(c.judged_at),
+        "created_at": dt(c.created_at),
+        "updated_at": dt(c.updated_at),
     }
     if product is not None:
         data["product"] = product_out(product)

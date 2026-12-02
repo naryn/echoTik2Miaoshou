@@ -521,6 +521,46 @@ class CandidateProduct(Base):
     entered_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
+class CrossCategoryCandidate(Base):
+    """跨类目选品池：从其他类目新品榜筛出的、可挂靠家居场景的轻小件。
+
+    与 candidate_products 完全独立：不参与每日选品队列，也不会被队列重跑清理。
+    同一账号下按商品幂等，重复判断只更新结论。
+    """
+
+    __tablename__ = "cross_category_candidates"
+    __table_args__ = (
+        UniqueConstraint("client_id", "product_id", name="uq_cross_category_client_product"),
+        Index("ix_cross_category_client_score", "client_id", "score"),
+    )
+
+    pool_id: Mapped[str] = mapped_column(String(64), primary_key=True, default=lambda: new_id("xcat"))
+    client_id: Mapped[str] = mapped_column(
+        ForeignKey("collector_clients.client_id"), nullable=False, index=True
+    )
+    product_id: Mapped[str] = mapped_column(ForeignKey("products.id"), nullable=False, index=True)
+    # 来源 FastMoss 一级类目（如 美妆个护 / 宠物用品）
+    source_category_id: Mapped[str] = mapped_column(String(64), default="")
+    source_category_name: Mapped[str] = mapped_column(String(128), default="")
+    # 商品自身的类目路径（FastMoss all_category_name / category）
+    product_category: Mapped[str] = mapped_column(String(512), default="")
+    # LLM 判定的场景数组；scenes_text 为逗号拼接，供 SQLite LIKE 筛选
+    scenes_json: Mapped[list | None] = mapped_column(JSON, nullable=True)
+    scenes_text: Mapped[str] = mapped_column(String(256), default="")
+    light_small: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    score: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    reason: Mapped[str] = mapped_column(String(256), default="")
+    price: Mapped[float | None] = mapped_column(Float, nullable=True)
+    sales: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    rank_position: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    snapshot_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    judged_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, onupdate=utcnow
+    )
+
+
 class MarketSnapshot(Base):
     """商机中心一次同步的快照：热词、高潜力商品、热销商品共用同一快照 ID。
 

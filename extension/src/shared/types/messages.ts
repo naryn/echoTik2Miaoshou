@@ -24,11 +24,14 @@ import type {
   LlmConfig,
   OpportunityAnalysis,
   OpportunityBrief,
+  OpportunitySchedule,
   ScoreResult,
   ShopProduct,
   ShopSyncState,
   SubmissionLedgerRecord,
+  OpportunityWordSubmission,
 } from './opportunity';
+import type { ErpOp, ErpOpParams } from '@/modules/miaoshou/erp-ops';
 import type {
   AdminBatchQuery,
   AdminClientList,
@@ -45,6 +48,12 @@ import type {
   TaskItem,
 } from './remote';
 import type { DebugLogEntry } from '@/modules/debug/log';
+import type {
+  ProductLocalizationInput,
+  ProductLocalizationResult,
+} from '@/modules/miaoshou/product-localization';
+import type { CategoryFitInput, CategoryFitResult } from '@/modules/miaoshou/category-fit';
+import type { ImageGenConfig, ImageGenSlotKind, ImageGenTask } from './image-gen';
 
 /** 消息信封 */
 export interface MessageEnvelope<K extends keyof MessageMap> {
@@ -129,6 +138,8 @@ export interface MessageMap {
   'shopSearch.lastResult': { req: void; res: ShopSearchLastSync | null };
   'widget.openDashboard': { req: void; res: { opened: true } };
   'widget.locateWorkerTab': { req: void; res: { focused: boolean } };
+  /** 在新标签页打开外部链接（content script 无法访问 tabs API） */
+  'tabs.open': { req: { url: string }; res: { opened: true } };
 
   // ---- 数据查询类（UI → background → 远程 REST 薄透传，规范 §7） ----
   /** 历史榜单快照筛选分页 */
@@ -226,6 +237,11 @@ export interface MessageMap {
     req: { content_base64: string; mime: string; filename: string };
     res: { done: true };
   };
+  /** 1688 以图搜图：background 下载图片，打开首页并用 CDP 可信事件完成「hover 相机 → 粘贴 → 点搜索」 */
+  'imageSearch1688.open': {
+    req: { image_url: string };
+    res: { tab_id: number };
+  };
   // ---- 妙手 ERP 页面桥（background → erp.91miaoshou.com content script） ----
   /** 在妙手「TikTok 采集箱」按商品标题搜索：打开/复用标签页，填入标题并点击搜索 */
   'miaoshou.searchTitle': {
@@ -302,9 +318,61 @@ export interface MessageMap {
     req: { include_ranking?: boolean; verify_limit?: number; ranking_limit?: number } | void;
     res: SelectionPipelineState;
   };
-  // ---- 商机中心（紫鸟 CDP，扩展侧执行）----
-  /** 连接测试：探测紫鸟调试端口与商机中心页签登录态（不经过服务端） */
-  'market.cdpTest': { req: { endpoint?: string } | void; res: MarketCdpTestResult };
+  // ---- 跨类目选品（FastMoss 各类目新品榜 → 轻小件判断 → 独立池）----
+  /** 启动跨类目选品：按勾选类目逐类抓新品榜，硬门槛 + LLM 判断后入池 */
+  'crossCategory.run': {
+    req: {
+      categories: { id: string; name: string }[];
+      region?: string;
+      limit_per_category?: number;
+      price_cap?: number;
+      min_score?: number;
+      model?: string;
+      extra_block_keywords?: string[];
+    };
+    res: CrossCategoryRunState;
+  };
+  /** 跨类目选品进度（UI 轮询） */
+  'crossCategory.progress': { req: void; res: CrossCategoryRunState };
+  /** 取消跨类目选品 */
+  'crossCategory.cancel': { req: void; res: CrossCategoryRunState };
+  /** 本地 Ollama 模型列表与默认 27B 选择 */
+  'crossCategory.models': {
+    req: void;
+    res: { models: string[]; model: string; preferred: boolean; note: string };
+  };
+  /** 跨类目池分页查询 */
+  'crossCategory.listPool': {
+    req: {
+      scene?: string;
+      source_category?: string;
+      min_score?: number;
+      keyword?: string;
+      region?: string;
+      page?: number;
+      per_page?: number;
+    } | void;
+    res: { items: CrossCategoryPoolItem[]; total: number; page: number; per_page: number };
+  };
+  /** 按当前筛选条件一次性获取池内全部商品 ID（供「勾选全部」，不受分页限制） */
+  'crossCategory.listPoolIds': {
+    req: {
+      scene?: string;
+      source_category?: string;
+      min_score?: number;
+      keyword?: string;
+      region?: string;
+    } | void;
+    res: { product_ids: string[]; total: number };
+  };
+  /** 移出跨类目池 */
+  'crossCategory.deletePoolItem': { req: { pool_id: string }; res: { deleted: string } };
+  /** 跨类目池批量创建 ERP 采集批次并立即启动（同一商品自动去重） */
+  'crossCategory.createBatch': {
+    req: { product_ids: string[] };
+    res: { batch_id: string; closed_batch_ids?: string[]; total: number };
+  };
+  // ---- 商机中心（妙手接口，扩展侧执行）----
   /** 同步商机中心：抓取热词 + 高潜力商品 + 热销商品并生成快照 */
   'market.sync': { req: { region?: string; max_pages?: number } | void; res: MarketSyncReport };
   /** 全流程进度（UI 轮询） */
@@ -446,7 +514,20 @@ export interface MessageMap {
     };
   };
 
-  // ---- 妙手商机提报：content script → background ----
+  // ---- 妙手商机提报：管理台 → background（background 注入妙手页面完成同源请求）----
+  /** 妙手 ERP 业务操作（店铺/商机/提报/商品库同步），仅管理员可用 */
+  'miaoshou.erp': {
+    req: { [K in ErpOp]: { op: K; params: ErpOpParams<K> } }[ErpOp];
+    res: unknown;
+  };
+  /** 测试妙手开放平台 AppKey（直接调 OpenAPI，不走页面桥） */
+  'miaoshou.testOpenApi': {
+    req: undefined;
+    res: {
+      shops: number;
+      sample: { shopId: number; shopName: string; site: string }[];
+    };
+  };
   /** 整店替换本地商品库（本次未返回的旧商品标记 deleted） */
   'shopProducts.replace': {
     req: { shopId: number; site: string; items: ShopProduct[] };
@@ -482,10 +563,83 @@ export interface MessageMap {
     req: { records: SubmissionLedgerRecord[] };
     res: { saved: number };
   };
+  /** 合并远端对账结果到本地台账（只改状态，不写 outbox） */
+  'opportunity.reconcileSubmissions': {
+    req: { records: SubmissionLedgerRecord[] };
+    res: { merged: number };
+  };
+  /** 保存商机定时试运行配置（background 创建/清理 alarm；仅 dry-run） */
+  'opportunity.schedule': {
+    req: { schedule: OpportunitySchedule };
+    res: { schedule: OpportunitySchedule; next_run_at: number | null };
+  };
   /** 读取本地台账中已提交过的 (商机, 商品) 组合 */
   'opportunity.submittedPairs': {
     req: { withinHours?: number } | void;
     res: { pairs: string[] };
+  };
+  /** 读取需要跳过的商机词（2 天内提报过或已提报通过） */
+  'opportunity.submittedWords': {
+    req: { shopId: number; withinHours?: number };
+    res: { words: string[] };
+  };
+  /** 写入商机词提报缓存（通过的词永久跳过） */
+  'opportunity.saveWords': {
+    req: { records: OpportunityWordSubmission[] };
+    res: { saved: number };
+  };
+  /** 商品本地化（标题/描述/SKU 翻译）：content script 提取页面信息，background 调翻译模型 */
+  'productLocalize.run': {
+    req: { input: ProductLocalizationInput };
+    res: ProductLocalizationResult;
+  };
+  /** 商品本地化模型连接测试（按 localization_config 的地址/协议/模型） */
+  'productLocalize.test': {
+    req: void;
+    res: { connected: boolean; model: string; ms: number; error?: string };
+  };
+  /** 编辑页类目适配：当前类目不在允许清单时，用本地 LLM 推荐三级类目 */
+  'categoryFit.run': {
+    req: { input: CategoryFitInput };
+    res: CategoryFitResult;
+  };
+  // ---- 商品图 AI 重新生成（妙手编辑页图片角标 / 对比确认替换）----
+  /** 提交一张图片的重新生成任务（异步，排队执行） */
+  'imageGen.submit': {
+    req: {
+      prompt: string;
+      ref_url: string;
+      slot_kind?: ImageGenSlotKind;
+      slot_index: number;
+      page_url: string;
+      aspect_ratio?: string;
+    };
+    res: { task: ImageGenTask };
+  };
+  /** 读取某页面发起的全部任务（content script 轮询刷新角标） */
+  'imageGen.list': {
+    req: { page_url?: string } | void;
+    res: { tasks: ImageGenTask[] };
+  };
+  /** 读取生成结果（base64 图片） */
+  'imageGen.result': {
+    req: { id: string };
+    res: { mime: string; base64: string } | null;
+  };
+  /** 放弃任务（用户点「放弃」） */
+  'imageGen.cancel': { req: { id: string }; res: { ok: true } };
+  /** 删除任务与结果 */
+  'imageGen.remove': { req: { id: string }; res: { ok: true } };
+  /** 读取远端图片为 dataURL（撤销替换时重新上传原图用） */
+  'imageGen.fetchImage': { req: { url: string }; res: { data_url: string } };
+  /** 读取图片生成配置 */
+  'imageGen.config.get': { req: void; res: ImageGenConfig };
+  /** 保存图片生成配置 */
+  'imageGen.config.set': { req: ImageGenConfig; res: ImageGenConfig };
+  /** 图片生成源连接测试 */
+  'imageGen.test': {
+    req: void;
+    res: { connected: boolean; ms: number; error?: string };
   };
   // ---- 调试日志（跨上下文环形缓冲） ----
   'debug.readLogs': { req: { limit?: number }; res: { items: DebugLogEntry[] } };
@@ -701,21 +855,6 @@ export interface SelectionDeepVerifyTask {
   last_seen_at: string | null;
 }
 
-/** 商机中心 CDP 连接测试结果 */
-export interface MarketCdpTestResult {
-  ok: boolean;
-  /** 紫鸟浏览器版本（/json/version 返回） */
-  browser: string;
-  /** 商机中心页签 URL */
-  target_url: string;
-  /** 页面登录态：null 表示无法判断 */
-  logged_in: boolean | null;
-  /** 实际探测的调试地址 */
-  endpoint: string;
-  /** 失败原因（ok=false 时给出可读说明） */
-  reason?: string;
-}
-
 /** 商机中心同步结果（服务端快照元数据） */
 export interface MarketSyncReport {
   snapshot_id: string;
@@ -744,6 +883,83 @@ export interface SelectionPipelineState {
   errors: string[];
   started_at?: string | null;
   finished_at?: string | null;
+}
+
+/** 跨类目选品：单个类目的执行进度 */
+export interface CrossCategoryCategoryState {
+  id: string;
+  name: string;
+  status: 'PENDING' | 'COLLECT' | 'JUDGE' | 'DONE' | 'FAILED' | 'CANCELLED';
+  /** 抓取到的榜单条数 */
+  collected: number;
+  /** 硬门槛剔除条数 */
+  gated: number;
+  /** 送入 LLM 判断条数 */
+  judged: number;
+  /** 判定通过条数 */
+  approved: number;
+  /** 模型缺项丢弃条数 */
+  dropped: number;
+  message: string;
+}
+
+/** 跨类目选品运行进度 */
+export interface CrossCategoryRunState {
+  running: boolean;
+  stage: 'IDLE' | 'COLLECT' | 'JUDGE' | 'SAVE' | 'DONE' | 'FAILED' | 'CANCELLED';
+  label: string;
+  /** 计划抓取的类目数（采集阶段） */
+  total: number;
+  /** 已完成类目数 */
+  done: number;
+  /** 已抓取榜单条数 */
+  collected: number;
+  /** 已送入 LLM 判断条数 */
+  judged: number;
+  /** 判定通过并入池条数 */
+  approved: number;
+  failed: number;
+  message: string;
+  errors: string[];
+  /** 每个类目的执行进度 */
+  categories: CrossCategoryCategoryState[];
+  started_at?: string | null;
+  finished_at?: string | null;
+  /** 本次使用的本地模型 */
+  model?: string;
+}
+
+/** 跨类目池条目（服务端 cross_category_out 结构） */
+export interface CrossCategoryPoolItem {
+  pool_id: string;
+  client_id: string;
+  product_id: string;
+  source_category_id: string;
+  source_category_name: string;
+  product_category: string;
+  scenes: string[];
+  light_small: boolean;
+  score: number;
+  reason: string;
+  price: number | null;
+  sales: number | null;
+  rank_position: number | null;
+  snapshot_id: string | null;
+  judged_at: string;
+  created_at: string;
+  updated_at: string;
+  product?: {
+    id: string;
+    platform: string;
+    region: string;
+    external_product_id: string;
+    title: string;
+    shop_name: string;
+    /** 店铺类型：0 未知 / 1 全托管 / 2 本土 / 3 跨境（池内仅返回 3） */
+    seller_type: number;
+    image_url: string;
+    detail_url: string;
+  };
 }
 
 /** MAIN world 桥请求体（EchoTik 页面同源请求） */

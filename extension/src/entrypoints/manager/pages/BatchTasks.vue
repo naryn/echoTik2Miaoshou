@@ -293,8 +293,12 @@ async function loadBatches(): Promise<void> {
   try {
     const payload = {
       status: listFilter.value.status || undefined,
-      date_from: listFilter.value.date_from ? new Date(listFilter.value.date_from).toISOString() : undefined,
-      date_to: listFilter.value.date_to ? new Date(listFilter.value.date_to + 'T23:59:59').toISOString() : undefined,
+      date_from: listFilter.value.date_from
+        ? new Date(`${listFilter.value.date_from}T00:00:00.000Z`).toISOString()
+        : undefined,
+      date_to: listFilter.value.date_to
+        ? new Date(`${listFilter.value.date_to}T23:59:59.999Z`).toISOString()
+        : undefined,
       page: listPage.value,
       per_page: 20,
     };

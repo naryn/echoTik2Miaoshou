@@ -1,0 +1,65 @@
+{
+  "meta": {
+    "market": "墨西哥 (MX)",
+    "source": "223 条跨境店商品标题风格分析",
+    "note": "关键词频次来自真实标题；Buen Fin 前缀频次以客观特征统计为准（62/223 = 27.8%）",
+    "generated_at": "2026-11-27"
+  },
+  "local_festival_and_seasonal": [
+    {"word": "Buen Fin", "meaning": "墨西哥版黑五大促", "frequency": 62, "note": "最强本地信号，27.8% 标题使用"},
+    {"word": "Navidad / Navideño / Navideña", "meaning": "圣诞节/圣诞的", "frequency": "高", "note": "样本主体为圣诞装饰"},
+    {"word": "Feliz Navidad", "meaning": "圣诞快乐", "frequency": 4},
+    {"word": "Posada / Posadas", "meaning": "墨西哥圣诞聚会传统", "frequency": 2},
+    {"word": "Día de Muertos", "meaning": "亡灵节", "frequency": 3},
+    {"word": "Viernes Negro", "meaning": "黑色星期五", "frequency": 1},
+    {"word": "Guadalupe / Virgen de Guadalupe", "meaning": "瓜达卢佩圣母（宗教主题）", "frequency": 2},
+    {"word": "Natividad / Nacimiento", "meaning": "耶稣诞生场景", "frequency": 3},
+    {"word": "San Valentín", "meaning": "情人节", "frequency": 1},
+    {"word": "Año Nuevo", "meaning": "新年", "frequency": 2},
+    {"word": "Día de Acción de Gracias", "meaning": "感恩节", "frequency": 1}
+  ],
+  "local_colloquial_expressions": [
+    {"word": "hazlo tú mismo", "meaning": "DIY", "frequency": 4},
+    {"word": "Papá Noel", "meaning": "圣诞老人（西语本地叫法）", "frequency": 5},
+    {"word": "peel and stick", "meaning": "自粘式（本地口语）", "frequency": 1},
+    {"word": "sin esfuerzo", "meaning": "毫不费力（营销口语）", "frequency": 1},
+    {"word": "alta gama", "meaning": "高端", "frequency": 1}
+  ],
+  "marketing_keywords": [
+    {"word": "#TOP PICKS", "meaning": "精选尾缀", "frequency": 16, "note": "主要出现在英文标题"},
+    {"word": "Perfect / Perfecto / Perfecta", "meaning": "完美", "frequency": 14},
+    {"word": "Ideal / Ideales / ideal", "meaning": "理想之选", "frequency": 13},
+    {"word": "Cute", "meaning": "可爱", "frequency": 6},
+    {"word": "Elegant / Elegante", "meaning": "优雅", "frequency": 4},
+    {"word": "Premium", "meaning": "高级", "frequency": 2},
+    {"word": "Oferta", "meaning": "优惠", "frequency": 2},
+    {"word": "Perfect Gift / Ideal Gift / Unique Gift", "meaning": "送礼卖点", "frequency": 4}
+  ],
+  "common_core_product_keywords": [
+    "gift bags / bolsas de regalo",
+    "door curtain / cortina de puerta",
+    "bolas navideñas (圣诞球)",
+    "door banner / banner de puerta",
+    "tree skirt / falda de árbol",
+    "candle holder / portavelas",
+    "fridge magnets / imanes para refrigerador",
+    "camino de mesa (桌旗)",
+    "night light / luz nocturna",
+    "window stickers / pegatinas de ventana"
+  ],
+  "translation_artifacts_to_avoid": [
+    {"wrong": "floco de nieve", "correct": "copo de nieve", "meaning": "雪花"},
+    {"wrong": "renacuajos", "correct": "renos", "meaning": "驯鹿（renacuajos 实为蝌蚪）"},
+    {"wrong": "pacho de caramelo", "correct": "bastón de caramelo", "meaning": "拐杖糖"},
+    {"wrong": "10.000 yuanes", "correct": "pesos / MXN", "meaning": "货币未本地化"},
+    {"wrong": "Se utilizan ...", "correct": "主动式自然表达", "meaning": "被动句式机翻"},
+    {"wrong": "Las adornos", "correct": "Los adornos", "meaning": "冠词性数错误"},
+    {"wrong": "中文逗号混入标题", "correct": "英文/西语逗号", "meaning": "直译残留"},
+    {"wrong": "#498890 等遗留编号", "correct": "删除", "meaning": "SKU 残留"}
+  ],
+  "recommended_length": {
+    "char_count": "150-200 字符",
+    "word_count": "20-30 词",
+    "rationale": "176-200 字符区间销量中位最高（291）"
+  }
+}

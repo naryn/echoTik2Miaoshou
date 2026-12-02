@@ -1,10 +1,10 @@
 /**
- * 网页图片收集入口：在任意网页的图片右上角叠加「上传到服务端」与「FastMoss 搜图」按钮
+ * 网页图片收集入口：在任意网页的图片右上角叠加「FastMoss 搜图」「1688 以图搜图」按钮
  * - 仅对管理员（identity_role=ADMIN 且已授权）注入，普通用户看不到按钮
  * - 单层固定覆盖层（pointer-events: none），按钮按图片视口坐标定位
  * - IntersectionObserver 只跟踪可见图片；scroll / resize / MutationObserver 触发下一帧重排
- * - 上传：把图片地址交给 background 下载字节并写入服务端 collected_images
- * - 搜图：background 下载图片并在新标签页自动完成 FastMoss 图搜（复用其登录态）
+ * - FastMoss 搜图：background 下载图片并在新标签页自动完成 FastMoss 图搜（复用其登录态）
+ * - 1688 搜图：background 下载图片，打开首页并 hover 相机按钮粘贴图片完成图搜
  * - 小于 48px 的图片不注入，避免图标、间距图干扰阅读
  */
 import { defineContentScript } from 'wxt/utils/define-content-script';
@@ -17,9 +17,9 @@ const HOST_ID = 'tk-image-collector-host';
 const MIN_IMAGE_SIZE = 48;
 /** 按钮尺寸（px） */
 const BUTTON_SIZE = 20;
-/** 双按钮间距（px） */
+/** 按钮间距（px） */
 const BUTTON_GAP = 2;
-/** 角标整体宽度（上传 + 搜图两个按钮） */
+/** 角标整体宽度（FastMoss 搜图 + 1688 搜图两个按钮） */
 const BADGE_WIDTH = BUTTON_SIZE * 2 + BUTTON_GAP;
 /** 单页最多跟踪的图片数量，避免超大页面卡顿 */
 const MAX_IMAGES = 800;
@@ -91,41 +91,6 @@ export default defineContentScript({
     }
 
     /**
-     * 上传单张图片：background 负责下载图片字节并写入服务端
-     * @param img 图片元素
-     * @param btn 触发上传的按钮
-     * @param after 上传结束后的回调（用于恢复按钮悬停可见状态）
-     */
-    async function upload(
-      img: HTMLImageElement,
-      btn: HTMLButtonElement,
-      after?: () => void,
-    ): Promise<void> {
-      const url = img.currentSrc || img.src;
-      if (!url || !/^(https?:|data:)/i.test(url)) {
-        toast('该图片地址不支持上传');
-        return;
-      }
-      if (btn.disabled) return;
-      btn.disabled = true;
-      const originalColor = btn.style.background;
-      btn.style.background = '#6b7280';
-      try {
-        const res = await sendMsg('product.collectImage', {
-          source_url: url,
-          title: (img.alt || document.title || '').slice(0, 512),
-        });
-        toast(res.deduped ? '该图片此前已上传过，无需重复上传' : '图片已上传到服务端');
-      } catch (e) {
-        toast(`上传失败：${e instanceof Error ? e.message : String(e)}`);
-      } finally {
-        btn.disabled = false;
-        btn.style.background = originalColor || '#2563eb';
-        after?.();
-      }
-    }
-
-    /**
      * FastMoss 搜图：background 下载图片字节，在搜索页标签自动完成图搜
      * @param img 图片元素
      * @param btn 触发搜图的按钮
@@ -159,7 +124,40 @@ export default defineContentScript({
     }
 
     /**
-     * 生成图片右上角的角标容器：上传按钮 + FastMoss 搜图按钮
+     * 1688 以图搜图：background 下载图片，打开首页并 hover 相机按钮粘贴图片完成图搜
+     * @param img 图片元素
+     * @param btn 触发搜图的按钮
+     * @param after 结束后的回调（用于恢复按钮悬停可见状态）
+     */
+    async function searchOn1688(
+      img: HTMLImageElement,
+      btn: HTMLButtonElement,
+      after?: () => void,
+    ): Promise<void> {
+      const url = img.currentSrc || img.src;
+      // 1688 由服务端拉取该地址，data: 等本地地址无法被识别
+      if (!url || !/^https?:\/\//i.test(url)) {
+        toast('该图片地址不支持 1688 搜图');
+        return;
+      }
+      if (btn.disabled) return;
+      btn.disabled = true;
+      const originalColor = btn.style.background;
+      btn.style.background = '#6b7280';
+      try {
+        await sendMsg('imageSearch1688.open', { image_url: url });
+        toast('已在新标签页完成 1688 图搜');
+      } catch (e) {
+        toast(`1688 搜图失败：${e instanceof Error ? e.message : String(e)}`);
+      } finally {
+        btn.disabled = false;
+        btn.style.background = originalColor || '#ff6a00';
+        after?.();
+      }
+    }
+
+    /**
+     * 生成图片右上角的角标容器：FastMoss 搜图按钮 + 1688 搜图按钮
      * @param img 目标图片
      */
     function createBadge(img: HTMLImageElement): HTMLDivElement {
@@ -179,9 +177,15 @@ export default defineContentScript({
        * 创建单个圆形角标按钮
        * @param title 悬停提示与无障碍标签
        * @param background 背景色
-       * @param svg 图标路径
+       * @param content 图标 SVG；asText 为 true 时作为纯文本展示
+       * @param asText 是否以文字渲染（1688 品牌字标）
        */
-      function makeButton(title: string, background: string, svg: string): HTMLButtonElement {
+      function makeButton(
+        title: string,
+        background: string,
+        content: string,
+        asText = false,
+      ): HTMLButtonElement {
         const btn = document.createElement('button');
         btn.type = 'button';
         btn.title = title;
@@ -200,17 +204,16 @@ export default defineContentScript({
           'box-shadow:0 1px 4px rgba(0,0,0,.4)',
           'cursor:pointer',
         ].join(';');
-        btn.innerHTML = svg;
+        if (asText) {
+          btn.textContent = content;
+          btn.style.font = '700 7px/1 -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif';
+          btn.style.letterSpacing = '-.2px';
+        } else {
+          btn.innerHTML = content;
+        }
         return btn;
       }
 
-      const uploadBtn = makeButton(
-        '上传图片到服务端',
-        '#2563eb',
-        '<svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true">' +
-        '<path d="M8 10V3m0 0L5.5 5.5M8 3l2.5 2.5M3 10.5V12a1.5 1.5 0 0 0 1.5 1.5h7a1.5 1.5 0 0 0 1.5-1.5v-1.5" ' +
-        'fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>',
-      );
       const searchBtn = makeButton(
         'FastMoss 搜图',
         '#059669',
@@ -218,7 +221,13 @@ export default defineContentScript({
         '<circle cx="7" cy="7" r="4.2" fill="none" stroke="currentColor" stroke-width="1.6"/>' +
         '<path d="M10.2 10.2 13.5 13.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>',
       );
-      badge.append(uploadBtn, searchBtn);
+      const search1688Btn = makeButton(
+        '1688 以图搜图',
+        '#ff6a00',
+        '1688',
+        true,
+      );
+      badge.append(searchBtn, search1688Btn);
 
       /** 指针/焦点是否停留在图片或角标上 */
       let inside = false;
@@ -257,22 +266,22 @@ export default defineContentScript({
       img.addEventListener('mouseleave', hide);
       badge.addEventListener('mouseenter', show);
       badge.addEventListener('mouseleave', hide);
-      uploadBtn.addEventListener('focus', show);
-      uploadBtn.addEventListener('blur', hide);
       searchBtn.addEventListener('focus', show);
       searchBtn.addEventListener('blur', hide);
-      uploadBtn.addEventListener('click', (event) => {
-        event.preventDefault();
-        event.stopPropagation();
-        void upload(img, uploadBtn, () => {
-          if (!inside && !uploadBtn.disabled) setVisible(false);
-        });
-      });
+      search1688Btn.addEventListener('focus', show);
+      search1688Btn.addEventListener('blur', hide);
       searchBtn.addEventListener('click', (event) => {
         event.preventDefault();
         event.stopPropagation();
         void searchImage(img, searchBtn, () => {
           if (!inside && !searchBtn.disabled) setVisible(false);
+        });
+      });
+      search1688Btn.addEventListener('click', (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        void searchOn1688(img, search1688Btn, () => {
+          if (!inside && !search1688Btn.disabled) setVisible(false);
         });
       });
       return badge;

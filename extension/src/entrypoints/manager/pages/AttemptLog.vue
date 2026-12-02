@@ -58,8 +58,12 @@ async function load(): Promise<void> {
   errorText.value = null;
   try {
     data.value = await sendMsg('attempt.list', {
-      date_from: filter.value.date_from ? new Date(filter.value.date_from).toISOString() : undefined,
-      date_to: filter.value.date_to ? new Date(filter.value.date_to + 'T23:59:59').toISOString() : undefined,
+      date_from: filter.value.date_from
+        ? new Date(`${filter.value.date_from}T00:00:00.000Z`).toISOString()
+        : undefined,
+      date_to: filter.value.date_to
+        ? new Date(`${filter.value.date_to}T23:59:59.999Z`).toISOString()
+        : undefined,
       batch_id: filter.value.batch_id || undefined,
       task_id: filter.value.task_id || undefined,
       result: filter.value.result || undefined,

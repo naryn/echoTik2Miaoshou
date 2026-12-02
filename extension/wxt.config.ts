@@ -20,6 +20,8 @@ export default defineConfig({
       'alarms',
       'notifications',
       'system.display',
+      // 用 CDP 在 1688 图搜页派发可信鼠标事件，把裁剪框拖到整图
+      'debugger',
       // 去掉扩展直连本地 Ollama 时携带的 Origin 头（Ollama 默认只放行 localhost，否则 403）
       'declarativeNetRequestWithHostAccess',
     ],
@@ -36,8 +38,6 @@ export default defineConfig({
       // 本地开发服务端（设置页「开发」环境）
       'http://localhost:9988/*',
       'http://127.0.0.1:9988/*',
-      // 紫鸟浏览器远程调试端口（商机中心 CDP 同步）
-      'http://127.0.0.1:9222/*',
       // 全站图片收集：任意网页图片右上角上传按钮所需的下载权限
       '<all_urls>',
     ],

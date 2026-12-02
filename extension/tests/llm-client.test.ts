@@ -3,6 +3,7 @@ import {
   buildScoreMessages,
   buildScorePrompt,
   buildVerifyPrompt,
+  chatJsonOpenAI,
   extractJson,
   guardScore,
   parseScorePayload,
@@ -50,6 +51,45 @@ describe('extractJson', () => {
   it('非法输出返回 null', () => {
     expect(extractJson('not json')).toBeNull();
     expect(extractJson('')).toBeNull();
+  });
+  it('剥离订阅转 API 网关的 <escape> 包裹', () => {
+    expect(extractJson('<escape>{"a":3}</escape>')).toEqual({ a: 3 });
+  });
+});
+
+describe('chatJsonOpenAI', () => {
+  it('按 OpenAI 兼容协议请求并解析 JSON', async () => {
+    const calls: { url: string; init: RequestInit }[] = [];
+    vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+      calls.push({ url, init });
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          choices: [{ message: { content: '<escape>{"ok":true}</escape>' } }],
+        }),
+      };
+    });
+    const out = await chatJsonOpenAI(
+      {
+        base_url: 'http://127.0.0.1:8000/v1/',
+        api_key: 'secret',
+        model: 'gpt-6-mini',
+        timeout_ms: 5000,
+      },
+      [{ role: 'user', content: 'hi' }],
+      512,
+      { temperature: 0.2 },
+    );
+    expect(out).toEqual({ ok: true });
+    expect(calls[0].url).toBe('http://127.0.0.1:8000/v1/chat/completions');
+    expect((calls[0].init.headers as Record<string, string>).Authorization).toBe('Bearer secret');
+    const body = JSON.parse(String(calls[0].init.body));
+    expect(body.model).toBe('gpt-6-mini');
+    expect(body.max_tokens).toBe(512);
+    expect(body.temperature).toBe(0.2);
+    expect(body.response_format).toEqual({ type: 'json_object' });
+    expect(body.stream).toBe(false);
   });
 });
 
@@ -156,7 +196,7 @@ describe('scoreAndPick', () => {
     { id: '2', title: 'Falda Navideña de Felpa para Árbol' },
   ];
 
-  it('高分候选经复核保留，缺复核项的候选被压到 55', async () => {
+  it('高分候选经复核保留，缺复核项保留原分', async () => {
     const fetchMock = vi
       .fn()
       // 第一批打分
@@ -170,17 +210,48 @@ describe('scoreAndPick', () => {
           ],
         }),
       )
-      // 二段复核只确认第 1 条
+      // 二段复核只确认第 1 条：第 2 条缺项应保留原分，而不是压到 55
       .mockResolvedValueOnce(ollama({ checks: [{ i: 1, ok: true }] }));
     vi.stubGlobal('fetch', fetchMock);
 
     const result = await scoreAndPick(opp, candidates, config, { minScore: 60, pick: 5 });
     expect(result.degraded).toBe(false);
     expect(result.requiredType).toBe('guirnalda LED');
-    const above = result.scores.filter((s) => s.score >= 60);
-    expect(above.map((s) => s.id)).toEqual(['1']);
-    expect(above[0]).toMatchObject({ tier: 'SAME_PRODUCT', highConfidence: true });
+    expect(result.scores.find((s) => s.id === '1')).toMatchObject({
+      score: 92,
+      tier: 'SAME_PRODUCT',
+      highConfidence: true,
+    });
+    expect(result.scores.find((s) => s.id === '2')?.score).toBe(80);
+    expect(result.scores.find((s) => s.id === '2')?.reason).toContain('复核缺项');
+  });
+
+  it('复核显式 ok=false 仍压到 55', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        ollama({
+          requiredType: 'guirnalda LED',
+          requiredAttrs: 'Navidad + USB',
+          scores: [
+            { i: 1, sameType: true, festivalOk: true, attrsOk: true, score: 92, evidence: 'Guirnalda LED USB', reason: 'ok' },
+            { i: 2, sameType: true, festivalOk: true, attrsOk: true, score: 80, evidence: 'Falda Navideña', reason: 'ok' },
+          ],
+        }),
+      )
+      .mockResolvedValueOnce(
+        ollama({
+          checks: [
+            { i: 1, ok: true },
+            { i: 2, ok: false, missing: 'falta USB' },
+          ],
+        }),
+      );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const result = await scoreAndPick(opp, candidates, config, { minScore: 60, pick: 5 });
     expect(result.scores.find((s) => s.id === '2')?.score).toBe(55);
+    expect(result.scores.filter((s) => s.score >= 60).map((s) => s.id)).toEqual(['1']);
   });
 
   it('LLM 不可用时降级为词法分', async () => {

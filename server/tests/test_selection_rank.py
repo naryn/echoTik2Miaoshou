@@ -365,6 +365,63 @@ def test_rank_pipeline_generates_candidates(client, db_session):
     assert by_id["222"]["market_match"]["hot_product"]["listed"] is False
 
 
+def test_hot_product_matched_across_category(client, db_session):
+    """热销榜是全站榜单（仅一级类目），不能按商机三级类目分组过滤。"""
+    _seed_fastmoss_tree(db_session)
+    account = register_client(client)
+    headers = account["headers"]
+
+    payload = _market_payload()
+    payload["hot_products"] = [
+        {
+            "lead_id": "hot-2",
+            "title": "硅胶手机壳 全包",
+            # 与商机中心的三级类目完全不同，仍应按标题跨类目匹配
+            "level1_cate_name": "居家日用",
+            "rank_position": 1,
+        }
+    ]
+    resp = client.post("/v1/market/keywords/snapshots", json=payload, headers=headers)
+    assert resp.status_code == 200, resp.text
+
+    resp = client.post(
+        "/v1/selection/rank/plan", json={"region": "MX", "top_n": 10}, headers=headers
+    )
+    assert resp.status_code == 200, resp.text
+
+    snapshot_id = _create_rank_snapshot(client, headers, "req-rank-hot")
+    _upsert_entries(
+        client,
+        headers,
+        snapshot_id,
+        [
+            {
+                "external_product_id": "222",
+                "title": "硅胶手机壳 全包",
+                "rank_position": 1,
+                "sales": 500,
+                "metrics_json": {
+                    "all_category_name": ["手机与数码", "手机配件", "手机壳"],
+                    "sold_count": 500,
+                    "sold_count_inc_rate": 40,
+                    "launch_time": _iso(60 * 24 * 20),
+                },
+            }
+        ],
+    )
+
+    resp = client.post(
+        "/v1/selection/rank/queue/generate", json={"region": "MX"}, headers=headers
+    )
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["data"]["candidate_count"] == 1
+
+    resp = client.get("/v1/selection/queue", params={"table": "rank"}, headers=headers)
+    items = resp.json()["data"]["items"]
+    assert items[0]["product"]["external_product_id"] == "222"
+    assert items[0]["market_match"]["hot_product"]["listed"] is True
+
+
 def test_rank_pipeline_skips_stale_snapshot(client, db_session):
     _seed_fastmoss_tree(db_session)
     account = register_client(client)

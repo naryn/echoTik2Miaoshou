@@ -229,14 +229,14 @@ def create_market_snapshot(db: Session, client_id: str, payload: dict) -> tuple[
         lead_id = str(item.get("lead_id") or "").strip()
         if not lead_id or lead_id in seen_hot_products:
             continue
+        external_id, id_missing = _external_product_id(item.get("external_product_id"))
         title_norm = normalize_market_text(item.get("title"))[:256]
-        # 202 卡片没有独立商品 ID：同一标题只保留最靠前的一条
-        if title_norm and title_norm in seen_hot_titles:
+        # 无独立商品 ID 的来源（202 卡片）按标题去重；有 TikTok 商品 ID 时同名商品是不同商品，全部保留
+        if id_missing and title_norm and title_norm in seen_hot_titles:
             continue
         seen_hot_products.add(lead_id)
         if title_norm:
             seen_hot_titles.add(title_norm)
-        external_id, _ = _external_product_id(item.get("external_product_id"))
         db.add(
             MarketHotProductItem(
                 snapshot_id=snapshot.snapshot_id,

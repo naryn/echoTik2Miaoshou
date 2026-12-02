@@ -126,10 +126,12 @@ export async function clusterOpportunities(
   if (!rows.length) return { clusters: [], degraded: false };
   const now = options.now ?? Date.now();
 
-  // 先按三级类目硬分组：不同类目的商机不混进同一方向簇；再在类目内部做向量聚类
+  // 先按三级类目硬分组：不同类目的商机不混进同一方向簇；再在类目内部做向量聚类。
+  // 商品商机与关键词商机的指标口径不同（商品商机搜索量常为 0），同簇会互相稀释，因此类型也参与分组。
   const buckets = new Map<string, OpportunityBrief[]>();
   for (const row of rows) {
-    const key = row.cat || row.categoryLevel3 || 'unknown';
+    const type = String(row.opportunityType ?? '').toUpperCase() === 'PRODUCT' ? 'PRODUCT' : 'KEYWORD';
+    const key = `${type}|${row.cat || row.categoryLevel3 || 'unknown'}`;
     const list = buckets.get(key) ?? [];
     list.push(row);
     buckets.set(key, list);

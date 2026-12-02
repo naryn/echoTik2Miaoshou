@@ -520,6 +520,64 @@ export function createApiClient(opts: ApiClientOptions) {
         null,
       ) as Promise<{ items: import('@/shared/types/messages').SelectionCandidate[] }>;
     },
+    /** 跨类目池批量入池（同一账号 + 商品幂等） */
+    upsertCrossCategoryPool(items: Record<string, unknown>[]) {
+      return request('POST', '/v1/cross-category/pool', { items }, null) as Promise<{
+        upserted: number;
+        created: number;
+        updated: number;
+        errors: string[];
+      }>;
+    },
+    /** 跨类目池分页查询 */
+    listCrossCategoryPool(
+      payload: {
+        scene?: string;
+        source_category?: string;
+        min_score?: number;
+        keyword?: string;
+        region?: string;
+        page?: number;
+        per_page?: number;
+      } = {},
+    ) {
+      return request(
+        'GET',
+        `/v1/cross-category/pool${buildQueryString(payload as Record<string, string | number | boolean | undefined>)}`,
+        null,
+        null,
+      ) as Promise<{
+        items: import('@/shared/types/messages').CrossCategoryPoolItem[];
+        total: number;
+        page: number;
+        per_page: number;
+      }>;
+    },
+    /** 按当前筛选条件获取池内全部商品 ID（「勾选全部」，不受分页限制） */
+    listCrossCategoryPoolIds(
+      payload: {
+        scene?: string;
+        source_category?: string;
+        min_score?: number;
+        keyword?: string;
+        region?: string;
+      } = {},
+    ) {
+      return request(
+        'GET',
+        `/v1/cross-category/pool/ids${buildQueryString(payload as Record<string, string | number | boolean | undefined>)}`,
+        null,
+        null,
+      ) as Promise<{ product_ids: string[]; total: number }>;
+    },
+    /** 移出跨类目池 */
+    deleteCrossCategoryPoolItem(poolId: string) {      return request(
+        'DELETE',
+        `/v1/cross-category/pool/${encodeURIComponent(poolId)}`,
+        null,
+        null,
+      ) as Promise<{ deleted: string }>;
+    },
     /** 对标/目标店铺列表 */
     listWatchlistShops(payload: { shop_type?: string } = {}) {
       return request(

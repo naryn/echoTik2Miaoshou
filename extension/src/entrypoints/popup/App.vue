@@ -40,8 +40,8 @@ async function openPanel(): Promise<void> {
 
 <style scoped>
 .support {
-  margin: 12px 0 0;
+  margin: 14px 0 0;
   color: #6b7280;
-  font-size: 12px;
+  font-size: 13px;
 }
 </style>

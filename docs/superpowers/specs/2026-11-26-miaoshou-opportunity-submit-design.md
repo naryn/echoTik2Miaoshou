@@ -13,7 +13,7 @@
 
 | 项 | 结论 |
 |---|---|
-| 开放平台文档 | [index.md](file:///Volumes/StudioData/code/source/github/AI_Creative_Product_Factory/docs/miaoshou_doc/index.md) 只覆盖商品/采集箱/包裹/仓储/采购，**没有任何商机提报接口**，无法走官方 OpenAPI |
+| 开放平台文档 | 妙手开放平台应用 API Key 已在后台配置（AppKey/AppSecret + HmacSHA256 签名，基址 `https://openapi-erp.91miaoshou.com`）；但 [接口清单](file:///Volumes/StudioData/code/source/github/AI_Creative_Product_Factory/docs/miaoshou_doc/index.md) 的 196 个接口只覆盖商品/采集箱/包裹/仓储/采购，**没有任何商机提报接口**，商机链路仍只能走内部接口。完整对照见 [miaoshou-api-mapping.md](file:///Volumes/StudioData/code/source/github/echoTik2Miaoshou/docs/adapters/miaoshou-api-mapping.md) |
 | 页面形态 | Vue 2 SPA，页面自身通过 axios 调 JSON 接口；接口基址为 `https://erp.91miaoshou.com/api` |
 | 接口鉴权 | 仅依赖登录态 Cookie + 可选 `X-Breadcrumb` 追踪头，**没有请求签名**（阿里 securesdk 用于登录/风控，不在普通接口签名链路上） |
 | 可达性实测 | 未登录直接 POST `/api/platform/tiktok/item/opportunity/searchOpportunityList` 返回 `{"result":"fail","code":50001,"reason":"您的授权已经过期，请重新登录"}`，说明路径正确、网关可用，只差登录态 |
@@ -40,7 +40,7 @@
 | 商机聚类 | 按 `title + queryWords` 用 bge-m3 向量聚类（如“帽子”类词归为一簇），输出方向/主题簇 |
 | 优先级 | 簇与簇内商机按「高搜索量 + 低在售商品数 + 趋势信号」排序：`heat = searchVolume / competitorProductCount`，叠加 `recomInfo`、`videoViewPv`、上架/过期时间 |
 | 匹配 | 同类型即可，不追求完全相同：LLM 分档（90 同一产品 / 60-89 同类型 / <30 不同产品），`>=60` 即可提报，`>=80` 高置信；按分数从高到低优先提报 |
-| LLM | Ollama `/api/chat`，默认 `qwen3:14b`（实测比 30b 更少误判），`format=json`、`think=false`、`temperature=0`，单批 20 条 |
+| LLM | Ollama `/api/chat`，默认本机已安装的 27B（当前为 `qwen3.8:27b-mlx`，运行时会自动挑选），`format=json`、`think=false`、`temperature=0`，单批 20 条 |
 | 候选合法性 | 本地状态 `onsale` + 远端 `hasSubmitOpportunity` 双重过滤；远端接口为最终权威 |
 | 提交 | 逐条调用 `submitOpportunityItem`（与页面批量提报一致），限速 + 逐条记录 |
 | 默认模式 | 首次运行默认「试运行（dry-run）」：只出匹配与校验结果，不真正提交 |
@@ -81,7 +81,11 @@
   6. 写入本地台账 + 运行结果表 → 下一个商机
 ```
 
-## 四、接口契约（2026-11-26 在登录态 Chrome 9223 实测确认）
+## 四、接口契约（2026-11-26 历史实测确认）
+
+> 鉴权方式与开放平台 AppKey 的统一说明见 [miaoshou-api-mapping.md](file:///Volumes/StudioData/code/source/github/echoTik2Miaoshou/docs/adapters/miaoshou-api-mapping.md)。本文以下均为**登录态内部接口**：开放平台当前没有商机相关 `/open/v1/...` 接口，AppKey 不能用于本链路。
+>
+> 2026-11-29 起：妙手操作优先走开放平台 AppKey；无开放接口的核验/自动化统一使用 **Ego 浏览器**。
 
 基址：`https://erp.91miaoshou.com/api`，同源 fetch，`credentials: 'include'`。
 响应信封两种形态并存：`{result:'success', data:...}` 与 `{result:'fail', reason:'...'}`；登录失效为 `{result:'fail', code:50001, reason:'您的授权已经过期，请重新登录'}`。
@@ -248,7 +252,7 @@ interface ShopProduct {
 
 ### 5.3 本地 LLM 打分（严格同品类提示词）
 
-- 协议：Ollama 原生 `/api/chat`，`stream:false`、`format:'json'`、`think:false`、`temperature:0`；默认模型 `qwen3:14b`（本机已安装），设置页可改。
+- 协议：Ollama 原生 `/api/chat`，`stream:false`、`format:'json'`、`think:false`、`temperature:0`；默认模型 `qwen3.8:27b-mlx`（本机已安装的 27B，页面加载时会自动挑选并写回 `llm_config`），设置页可改。
 - 运行在 background（有 `<all_urls>` host 权限，不受 Ollama 默认 CORS 限制）。
 - Prompt 输入：商机 `title`、`keywords`、三级类目、`listingCriteria.{productCategory,productBrand}` + 每批 8 条候选标题 + 4 组 few-shot（取自真实提报记录）。
 - **强制四步结构（校准后定稿，缺一步准确率明显下降）**：
@@ -262,6 +266,8 @@ interface ShopProduct {
 - 约束：单批 8、超时 30s、失败重试 1 次；解析时剥离 ```json 围栏、score 截断 0–100、缺项按 0 分。
 - 连接测试：覆层提供「测试 LLM」，失败时明确提示降级为词法。
 
+> 说明：以下为定稿时的 14B/30B 对比结论；2026-11-29 起默认模型已切换为运行环境中的 27B（当前 `qwen3.8:27b-mlx`），历史数据保留供参考。
+
 **模型选择：14b 够用。** 同一真值集对比（419 条历史提报记录中的 150 对，含 45 条平台 APPROVED）：
 
 | 模型 | 准确率 | 精确率（≥60） | 召回率 | 单商机耗时 |
@@ -269,7 +275,7 @@ interface ShopProduct {
 | `qwen3:14b` | 96.0% | 0.88 | 1.00 | 15–21s |
 | `qwen3:30b` | 92.2% | 0.84 | 0.95 | 相近或更慢（长上下文明显变慢） |
 
-14b 精度更好、占用内存更低，作为默认；30b 可配置但不推荐。生产环境固定 prompt、固定批大小（8）并缓存分数。
+14b 精度更好、占用内存更低，定稿时作为默认；30b 可配置但不推荐。后续按需求切换为 27B。生产环境固定 prompt、固定批大小（8）并缓存分数。
 
 ### 5.4 提交门槛（同类型即可，覆盖优先）
 
@@ -350,7 +356,7 @@ priority = 0.45*demand + 0.30*scarcity + 0.25*trend
 │ 每商机提报 [5] 个  每簇商机 [10]  □ 试运行    │
 │ 店铺商品 Hogalia 87 · Casalumi 16 · 2h前同步 [同步] │
 │ 可提报 onsale 82 / 16                               │
-│ LLM qwen3:14b  ● 已连接        [测试]        │
+│ LLM qwen3.8:27b-mlx  ● 已连接   [测试]        │
 │ 簇 24 个 · 已处理 6 · 已提交 12  [开始]      │
 ├──────────────────────────────────────────────┤
 │ 方向簇（按优先级）  搜索量  Δ7d   在售  信号  优先级│
@@ -416,9 +422,11 @@ IDLE → SYNCING(店铺商品) → RESOLVING(类目) → LISTING(商机分页)
 
 - 不绕过任何验证码/人机校验；遇到风控直接暂停并提示人工处理。
 - 默认 dry-run，必须显式关闭才会真正提交；单次运行提交数上限可配（默认 200）。
-- 只复用浏览器既有登录态，不读取、不存储妙手 Cookie / Token。
-- 不新增服务端接口；商品库直接来自妙手在线商品接口，避免扩大权限面。
-- 日志继续走 `dlog`，不打印完整 Cookie / 请求头。
+- 商机链路只复用浏览器既有登录态，不读取、不存储妙手 Cookie / Token。
+- 无开放接口的妙手操作/核验（智能体侧）统一使用 **Ego 浏览器**做 UI 自动化；扩展运行时仍走页面桥。
+- 开放平台能力（店铺/类目）使用 AppKey + HmacSHA256 签名；当前单机版 AppSecret 保存在本机扩展存储（设置页），由 background 直接调用；共享/生产环境建议改为服务端环境变量 + 签名代理，详见 [miaoshou-api-mapping.md](file:///Volumes/StudioData/code/source/github/echoTik2Miaoshou/docs/adapters/miaoshou-api-mapping.md)。
+- 不新增服务端业务表；商品库直接来自妙手在线商品接口，避免扩大权限面。
+- 日志继续走 `dlog`，不打印完整 Cookie / 请求头 / `x-sign`。
 
 ## 十、验收标准
 
@@ -439,7 +447,7 @@ IDLE → SYNCING(店铺商品) → RESOLVING(类目) → LISTING(商机分页)
 
 ## 十一、实测结论与剩余待确认
 
-2026-11-26 已在登录态 Chrome（9223）完成只读验证：
+2026-11-26 已完成只读验证（历史记录）：
 
 | 项目 | 结果 |
 |---|---|
@@ -484,7 +492,7 @@ IDLE → SYNCING(店铺商品) → RESOLVING(类目) → LISTING(商机分页)
 | 反例验证 | 跨节庆商机「Guirnalda Luces LED Flores Cempaschil」自动 0 推荐（历史上该商机 0/11）；同款圣诞灯串曾在该商机被平台拒 |
 | 速度 | 单商机 52 条候选：召回 ~1s + 2 批打分 ~16s + 复核 ~2s ≈ 17–21s |
 
-可复跑的原型脚本（临时目录，不入库，依赖已登录的 Chrome 9223 + 本机 Ollama）：
+历史原型脚本（临时目录，不入库，依赖当时已登录的妙手会话 + 本机 Ollama；核验改用 Ego 浏览器）：
 
 ```bash
 node /tmp/dbg-gather.mjs --opps=6        # 拉商机/详情/候选池 + 提报记录

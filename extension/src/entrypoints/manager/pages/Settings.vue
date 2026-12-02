@@ -12,9 +12,18 @@ import { onMounted, ref } from 'vue';
 import { browser } from 'wxt/browser';
 import { sendMsg } from '@/shared/messaging';
 import type { ClientMe } from '@/shared/types';
-import type { MarketCdpTestResult, MessageMap } from '@/shared/types/messages';
+import type { MessageMap } from '@/shared/types/messages';
 import { DEFAULT_MIAOSHOU_SELECTORS } from '@/modules/miaoshou/adapter';
-import { DEV_SERVER_URL, FIXED_SERVER_URL, idbClear, outboxPending, storageGet, storageSet } from '@/modules/storage';
+import {
+  DEV_SERVER_URL,
+  FIXED_SERVER_URL,
+  idbClear,
+  loadMiaoshouOpenApiConfig,
+  outboxPending,
+  saveMiaoshouOpenApiConfig,
+  storageGet,
+  storageSet,
+} from '@/modules/storage';
 import { loadBehaviorConfig, loadExecConfig, refreshState, saveBehaviorConfig, saveExecConfig, setAuthToken, clearAuthToken, store } from '../store';
 import { classifyError, downloadText, formatTime } from '../utils';
 
@@ -61,41 +70,73 @@ const updateResult = ref<{ version: string; download_url: string; notes: string;
 const serverEnv = ref<'prod' | 'dev'>('prod');
 const envSwitching = ref(false);
 
-// ---------------- 商机中心（紫鸟 CDP） ----------------
-/** 紫鸟远程调试地址 */
-const marketEndpoint = ref('http://127.0.0.1:9222');
-/** 连接测试中 */
-const marketTesting = ref(false);
-/** 连接测试结果 */
-const marketTestResult = ref<MarketCdpTestResult | null>(null);
+// ---------------- 妙手开放平台（AppKey） ----------------
+/** 妙手开放平台配置（AppSecret 只保存在本机扩展存储） */
+const miaoshouApi = ref({
+  app_key: '',
+  app_secret: '',
+  base_url: 'https://openapi-erp.91miaoshou.com',
+  site: 'MX',
+  timeout_ms: 20_000,
+});
+const miaoshouApiBusy = ref(false);
+const miaoshouApiResult = ref<string | null>(null);
 
-/**
- * 保存紫鸟调试地址（空值回落到默认 9222）
- */
-async function saveMarketEndpoint(): Promise<void> {
-  const endpoint = marketEndpoint.value.trim() || 'http://127.0.0.1:9222';
-  await storageSet('market_cdp_endpoint', endpoint);
-  marketEndpoint.value = endpoint;
-  feedback.value = `商机中心调试地址已保存：${endpoint}`;
+/** 读取本机保存的开放平台配置 */
+async function loadMiaoshouApi(): Promise<void> {
+  miaoshouApi.value = { ...(await loadMiaoshouOpenApiConfig()) };
 }
 
-/**
- * 连接测试：直接探测调试端口与商机中心页签（不经过服务端）
- */
-async function testMarketEndpoint(): Promise<void> {
-  marketTesting.value = true;
+/** 保存开放平台配置（仅本机） */
+async function saveMiaoshouApi(): Promise<void> {
   errorText.value = null;
-  try {
-    marketTestResult.value = await sendMsg('market.cdpTest', {
-      endpoint: marketEndpoint.value.trim() || undefined,
+  const appKey = miaoshouApi.value.app_key.trim();
+  const appSecret = miaoshouApi.value.app_secret.trim();
+  if (!appKey && !appSecret) {
+    await saveMiaoshouOpenApiConfig({
+      ...miaoshouApi.value,
+      app_key: '',
+      app_secret: '',
     });
+    feedback.value = '已清空妙手 AppKey/AppSecret，店铺/类目将回落到页面桥。';
+    return;
+  }
+  if (!appKey || !appSecret) {
+    errorText.value = '请填写妙手 AppKey 与 AppSecret（或同时留空以清空）';
+    return;
+  }
+  await saveMiaoshouOpenApiConfig({
+    ...miaoshouApi.value,
+    app_key: appKey,
+    app_secret: appSecret,
+  });
+  feedback.value = '妙手开放平台配置已保存（仅保存在本机扩展存储）。';
+}
+
+/** 直接调 OpenAPI 测试店铺接口（失败不回落到页面桥） */
+async function testMiaoshouApi(): Promise<void> {
+  miaoshouApiBusy.value = true;
+  errorText.value = null;
+  miaoshouApiResult.value = null;
+  try {
+    await saveMiaoshouOpenApiConfig({
+      ...miaoshouApi.value,
+      app_key: miaoshouApi.value.app_key.trim(),
+      app_secret: miaoshouApi.value.app_secret.trim(),
+    });
+    const r = await sendMsg('miaoshou.testOpenApi', undefined);
+    const sample = r.sample
+      .map((s) => `${s.shopId}:${s.shopName || '未命名'}`)
+      .join('、');
+    miaoshouApiResult.value = `连接成功：${r.shops} 个店铺${sample ? `（${sample}）` : ''}`;
   } catch (e) {
-    marketTestResult.value = null;
-    errorText.value = `连接测试失败：${classifyError(e).text}`;
+    errorText.value = `妙手开放平台测试失败：${classifyError(e).text}`;
   } finally {
-    marketTesting.value = false;
+    miaoshouApiBusy.value = false;
   }
 }
+
+// ---------------- 商机中心（妙手接口） ----------------
 
 /**
  * 切换服务环境：正式→内置生产地址，开发→本地项目服务端地址（localhost:9988）。
@@ -371,9 +412,9 @@ onMounted(async () => {
   // 回填当前认证 Token，便于切换或退出
   authTokenEdit.value = (await storageGet('auth_token')) ?? '';
   serverEnv.value = (await storageGet('server_env')) ?? 'prod';
-  marketEndpoint.value = await storageGet('market_cdp_endpoint');
   exec.value = await loadExecConfig();
   behavior.value = await loadBehaviorConfig();
+  await loadMiaoshouApi();
   await Promise.all([loadMe(), checkEnv(), loadTiktokTabs(), loadDataStats(), loadDebugLogs()]);
 });
 </script>
@@ -422,34 +463,51 @@ onMounted(async () => {
       </div>
     </div>
 
-    <!-- 商机中心：紫鸟 CDP 连接设置（同步热词/高潜力/热销） -->
+    <!-- 商机中心：热词/高潜力/热销同步（全部走妙手接口） -->
     <div class="card">
-      <h3>商机中心（紫鸟 CDP）</h3>
+      <h3>商机中心（妙手）</h3>
+      <p class="small muted" style="margin-bottom: 4px">
+        热词/高潜力来自妙手商机中心，热销来自妙手「数据选品 &gt; TikTok 热销」日榜，全部通过妙手接口同步。
+      </p>
+      <p class="small muted" style="margin-bottom: 0">
+        同步前请确保已在浏览器登录妙手 ERP。
+      </p>
+    </div>
+
+    <!-- 妙手开放平台：有开放接口的操作优先走 AppKey -->
+    <div class="card">
+      <h3>妙手开放平台（AppKey）</h3>
+      <p class="small muted">
+        店铺列表、类目树优先走 OpenAPI；商机提报、在线商品、热销榜暂无开放接口，仍走妙手页面桥。
+      </p>
       <div class="form-row">
-        <label>调试地址</label>
-        <input v-model="marketEndpoint" placeholder="http://127.0.0.1:9222" style="max-width: 240px" />
-        <button class="act" @click="saveMarketEndpoint">保存</button>
-        <button class="act" :disabled="marketTesting" @click="testMarketEndpoint">
-          {{ marketTesting ? '测试中…' : '连接测试' }}
+        <label>AppKey</label>
+        <input v-model="miaoshouApi.app_key" type="text" placeholder="ak_..." />
+      </div>
+      <div class="form-row">
+        <label>AppSecret</label>
+        <input v-model="miaoshouApi.app_secret" type="password" placeholder="as_..." />
+      </div>
+      <div class="form-row">
+        <label>站点</label>
+        <input v-model="miaoshouApi.site" type="text" style="max-width: 80px" />
+        <label>超时(ms)</label>
+        <input v-model.number="miaoshouApi.timeout_ms" type="number" min="1000" style="max-width: 110px" />
+      </div>
+      <div class="form-row">
+        <label>Base URL</label>
+        <input v-model="miaoshouApi.base_url" type="text" class="mono" />
+      </div>
+      <div class="btn-row">
+        <button class="act" @click="saveMiaoshouApi">保存</button>
+        <button class="act" :disabled="miaoshouApiBusy" @click="testMiaoshouApi">
+          {{ miaoshouApiBusy ? '测试中…' : '测试店铺接口' }}
         </button>
       </div>
-      <p class="small muted" style="margin-bottom: 4px">
-        紫鸟需以 <span class="mono">--remote-debugging-port=9222 --remote-allow-origins=*</span> 启动，并在其中打开商机中心页面。
+      <p v-if="miaoshouApiResult" class="small" style="margin-bottom: 0">{{ miaoshouApiResult }}</p>
+      <p class="small muted" style="margin-bottom: 0">
+        AppSecret 只保存在本机 chrome.storage，不会上传；请勿截图分享。
       </p>
-      <template v-if="marketTestResult">
-        <p
-          class="small"
-          :style="{ color: marketTestResult.ok ? '#166534' : '#b91c1c', margin: '0 0 4px' }"
-        >
-          {{ marketTestResult.ok ? `连接成功（${marketTestResult.browser || '未知版本'}）` : `连接失败：${marketTestResult.reason ?? '未知原因'}` }}
-        </p>
-        <p v-if="marketTestResult.target_url" class="small muted" style="margin: 0 0 4px; word-break: break-all">
-          页签：{{ marketTestResult.target_url }}
-        </p>
-        <p v-if="marketTestResult.ok" class="small muted" style="margin: 0">
-          登录态：{{ marketTestResult.logged_in === null ? '未知' : marketTestResult.logged_in ? '已登录' : '未登录' }}
-        </p>
-      </template>
     </div>
 
     <div class="card">

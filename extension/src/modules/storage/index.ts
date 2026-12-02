@@ -13,34 +13,74 @@ import type {
   FastMossShopCacheEntry,
   FastMossProductShopCacheEntry,
   LlmConfig,
+  LocalizationLlmConfig,
+  MiaoshouOpenApiConfig,
   OpportunityConfig,
   OpportunityRunState,
+  OpportunitySchedule,
+  OpportunityWordCacheRecord,
   RunnerCheckpoint,
   ShopSearchCategory,
   ShopSearchLastSync,
   ShopSyncState,
   SubmissionLedgerRecord,
 } from '@/shared/types';
-import { DEFAULT_BEHAVIOR_CONFIG, DEFAULT_EXEC_CONFIG } from '@/shared/types';
+import {
+  DEFAULT_BEHAVIOR_CONFIG,
+  DEFAULT_EXEC_CONFIG,
+  DEFAULT_MIAOSHOU_OPENAPI_CONFIG,
+  DEFAULT_SUBMIT_MIN_SCORE,
+} from '@/shared/types';
+import {
+  channelForMode,
+  DEFAULT_IMAGE_GEN_CONFIG,
+  type ImageGenConfig,
+  type ImageGenTask,
+} from '@/shared/types/image-gen';
+import type { LocalizationAppliedRecord } from '@/modules/miaoshou/product-localization';
 
 /** 商机提报默认配置 */
 export const DEFAULT_OPPORTUNITY_CONFIG: OpportunityConfig = {
   site: 'MX',
   shopId: null,
+  runAllShops: false,
   pickPerOpportunity: 5,
   opportunitiesPerCluster: 10,
   dryRun: true,
+  submitMode: 'dry-run',
+  headerPolicy: 'none',
+  dailyQuota: { PRODUCT: 5, KEYWORD: 10 },
   minScore: 60,
+  submitMinScore: DEFAULT_SUBMIT_MIN_SCORE,
   maxSubmissions: 200,
   submitIntervalMs: 1500,
 };
 
-/** 本地 LLM 默认配置 */
+/** 本地 LLM 默认配置（商机打分优先使用本机已安装的 27B 模型） */
 export const DEFAULT_LLM_CONFIG: LlmConfig = {
   base_url: 'http://127.0.0.1:11434',
-  model: 'qwen3:14b',
+  model: 'qwen3.8:27b-mlx',
   embed_model: 'bge-m3',
   timeout_ms: 60_000,
+};
+
+/**
+ * 商品本地化翻译默认配置：走本机 sub2api 网关（127.0.0.1:8090），
+ * 翻译质量优于本地小模型；也可切回 Ollama（api_mode=ollama）。
+ * sub2api 只接受 sk- 开头的 API Key；旧版本默认值（chatgpt2api 的 Key + 8000 端口）
+ * 会在 loadLocalizationConfig 中自动纠正，避免翻译一直 401。
+ * 提示词留空表示使用内置默认（product-localization.ts）。
+ */
+export const DEFAULT_LOCALIZATION_LLM_CONFIG: LocalizationLlmConfig = {
+  api_mode: 'openai',
+  base_url: 'http://127.0.0.1:8090/v1',
+  api_key: 'sk-c148396907f1d5e2bac153cb6fda46e3d7d33f7bc1c7e482927920464283f06d',
+  model: 'gpt-6',
+  temperature: 0.2,
+  num_predict: 3200,
+  timeout_ms: 180_000,
+  system_prompt: '',
+  user_prompt_template: '',
 };
 
 
@@ -109,19 +149,87 @@ export const STORAGE_DEFAULTS = {
   update_notice: null as { version: string; download_url: string; notes: string } | null,
   /** 上次检查插件更新的时间戳（毫秒） */
   update_checked_at: null as number | null,
-  /** 紫鸟浏览器远程调试地址（商机中心 CDP 同步用） */
-  market_cdp_endpoint: 'http://127.0.0.1:9222' as string,
   /** 妙手商机提报配置（站点/店铺/类目/试运行等） */
   opportunity_config: DEFAULT_OPPORTUNITY_CONFIG as OpportunityConfig,
   /** 商机运行检查点与最近一次运行摘要 */
   opportunity_run_state: null as OpportunityRunState | null,
+  /** 商机定时试运行（管理台页面托管，仅 dry-run） */
+  opportunity_schedule: {
+    enabled: false,
+    intervalMinutes: 360,
+  } as OpportunitySchedule,
   /** 提报台账（最近 500 条） */
   opportunity_submissions: [] as SubmissionLedgerRecord[],
+  /** 商机词提报缓存（2 天内提报过或已通过的词不再提报） */
+  opportunity_word_cache: [] as OpportunityWordCacheRecord[],
   /** 每个店铺的商品同步状态（按 shopId 索引） */
   shop_sync_state: {} as Record<string, ShopSyncState>,
   /** 本地 LLM 配置（Ollama 地址/模型） */
   llm_config: DEFAULT_LLM_CONFIG as LlmConfig,
+  /** 商品本地化翻译的独立模型配置（地址/模型/温度/超时/提示词） */
+  localization_config: DEFAULT_LOCALIZATION_LLM_CONFIG as LocalizationLlmConfig,
+  /** 妙手开放平台 AppKey/AppSecret（有开放接口的操作优先走 OpenAPI） */
+  miaoshou_openapi_config: DEFAULT_MIAOSHOU_OPENAPI_CONFIG as MiaoshouOpenApiConfig,
+  /** SKU 术语沉淀：按「维度||原值」索引，用于后续汇总成标准词库 */
+  sku_terms: {} as Record<string, SkuTermRecord>,
+  /** 本地化翻译历史：最近若干次翻译的标题与 SKU 对照，便于溯源与词库提炼 */
+  localization_history: [] as LocalizationHistoryEntry[],
+  /** 最近已应用的本地化结果：二次点击翻译时先展示前后对比（按 es-MX 标题匹配商品） */
+  localization_applied: [] as LocalizationAppliedRecord[],
+  /** 商品本地化弹窗的补充信息草稿：按原始中文标题缓存，重开弹窗可继续编辑 */
+  localization_drafts: {} as Record<string, string>,
+  /** 商品图 AI 重新生成的模型配置（生成源/地址/Key/模型/默认比例） */
+  image_gen_config: DEFAULT_IMAGE_GEN_CONFIG as ImageGenConfig,
+  /** 商品图生成任务元数据（图片字节存 IndexedDB，避免撑爆 storage quota） */
+  image_gen_tasks: [] as ImageGenTask[],
 };
+
+/** 单次翻译中沉淀的 SKU 术语 */
+export interface LocalizationSkuTerm {
+  /** 属性维度，如「颜色」 */
+  dimension: string;
+  /** 原始值 */
+  source: string;
+  /** es-MX 译文 */
+  target: string;
+}
+
+/** 一条翻译历史 */
+export interface LocalizationHistoryEntry {
+  id: string;
+  /** 翻译时间（ISO） */
+  at: string;
+  /** 来源页面 */
+  url: string;
+  /** 原标题 */
+  titleZh: string;
+  /** 译后标题 */
+  titleEs: string;
+  /** SKU 术语条数 */
+  termCount: number;
+  /** SKU 术语明细 */
+  terms: LocalizationSkuTerm[];
+  /** 模型给出的警告 */
+  warnings: string[];
+}
+
+/** SKU 术语记录（编辑页翻译时自动沉淀） */
+export interface SkuTermRecord {
+  /** 属性维度，如「颜色」 */
+  dimension: string;
+  /** 原文 */
+  source: string;
+  /** es-MX 译文 */
+  target: string;
+  /** 出现次数（同值同译累积） */
+  count: number;
+  /** 译文是否由 LLM 生成（false 表示命中内置词典） */
+  fromLlm: boolean;
+  /** 首次出现时间（ISO） */
+  firstSeen: string;
+  /** 最近出现时间（ISO） */
+  lastSeen: string;
+}
 
 export type StorageKey = keyof typeof STORAGE_DEFAULTS;
 export type StorageSchema = typeof STORAGE_DEFAULTS;
@@ -163,6 +271,61 @@ export async function storageGetMany<K extends StorageKey>(
 }
 
 /**
+ * 读取商品本地化模型配置。
+ * 历史版本默认指向 chatgpt2api（8000 端口 + 非 sk- Key），该 Key 对 sub2api 无效，
+ * 会把已保存的旧默认值就地纠正为 sub2api 配置，避免翻译一直 401。
+ */
+export async function loadLocalizationConfig(): Promise<LocalizationLlmConfig> {
+  const stored = await storageGet('localization_config');
+  const config = { ...DEFAULT_LOCALIZATION_LLM_CONFIG, ...stored };
+  if (config.api_mode !== 'openai') return config;
+  const legacy =
+    config.api_key.trim() === 'chatgpt2api' ||
+    /:8000\b/.test(config.base_url) ||
+    config.model.trim() === 'gpt-6-mini';
+  if (!legacy) return config;
+  return {
+    ...config,
+    base_url: DEFAULT_LOCALIZATION_LLM_CONFIG.base_url,
+    api_key: DEFAULT_LOCALIZATION_LLM_CONFIG.api_key,
+    model: DEFAULT_LOCALIZATION_LLM_CONFIG.model,
+  };
+}
+
+/**
+ * 读取商品图生成配置。
+ * 地址 / Key 留空时套用对应渠道预设；sub2api 复用商品本地化的 Sub2API 配置（同一个网关）。
+ */
+export async function loadImageGenConfig(): Promise<ImageGenConfig> {
+  const stored = await storageGet('image_gen_config');
+  const config = { ...DEFAULT_IMAGE_GEN_CONFIG, ...stored };
+  // 早期版本只有 openai-images / flow-web 两档；openai-images 统一归入 sub2api 渠道
+  if ((config.api_mode as unknown as string) === 'openai-images') {
+    config.api_mode = 'sub2api';
+  }
+  // Flow 网页桥接是独立服务，不做网关兜底
+  if (config.api_mode === 'flow-web') return config;
+  // 地址、Key 都填了就照用
+  if (config.base_url.trim() && config.api_key.trim()) return config;
+  // 否则套用渠道预设（sub2api 预设了网关与 Key；gpt-chart 的 Key 仍需用户在面板里填）
+  const preset = channelForMode(config.api_mode);
+  if (preset?.base_url) {
+    return {
+      ...config,
+      base_url: config.base_url.trim() || preset.base_url,
+      api_key: config.api_key.trim() || preset.api_key,
+    };
+  }
+  // 兜底：复用商品本地化的 Sub2API 配置
+  const localize = await loadLocalizationConfig();
+  return {
+    ...config,
+    base_url: config.base_url.trim() || localize.base_url,
+    api_key: config.api_key.trim() || localize.api_key,
+  };
+}
+
+/**
  * 读取客户端身份（聚合多个键）
  */
 export async function loadClientIdentity(): Promise<ClientIdentity> {
@@ -184,11 +347,28 @@ export async function saveClientIdentity(id: Partial<ClientIdentity>): Promise<v
   await browser.storage.local.set(id);
 }
 
+/**
+ * 读取妙手开放平台配置（AppKey/AppSecret）
+ */
+export async function loadMiaoshouOpenApiConfig(): Promise<MiaoshouOpenApiConfig> {
+  return storageGet('miaoshou_openapi_config');
+}
+
+/**
+ * 保存妙手开放平台配置
+ * @param config AppKey/AppSecret/站点等
+ */
+export async function saveMiaoshouOpenApiConfig(
+  config: MiaoshouOpenApiConfig,
+): Promise<void> {
+  await storageSet('miaoshou_openapi_config', config);
+}
+
 // ---------------- IndexedDB ----------------
 
 const DB_NAME = 'echotik_miaoshou_collector';
-/** v4：新增妙手商机提报所需的店铺商品库、LLM 分数缓存、商机快照 */
-const DB_VERSION = 4;
+/** v4：商机提报的店铺商品库/LLM 分数缓存/商机快照；v5：提报结果回传队列；v6：商品图生成结果 */
+const DB_VERSION = 6;
 
 /** IndexedDB store 名称枚举 */
 export const IDB_STORES = [
@@ -200,6 +380,8 @@ export const IDB_STORES = [
   'shop_products',
   'llm_score_cache',
   'opportunity_snapshots',
+  'submission_outbox',
+  'image_gen_results',
 ] as const;
 export type IdbStore = (typeof IDB_STORES)[number];
 

@@ -105,6 +105,21 @@ describe('clusterOpportunities', () => {
     await expect(clusterOpportunities([], embedder)).resolves.toEqual({ clusters: [], degraded: false });
   });
 
+  it('商品商机与关键词商机不并入同一簇', async () => {
+    const rows = [
+      row('k1', 'Luces LED Navideña', { keywords: 'Luces,LED' }),
+      row('k2', 'Luces LED Cobre', { keywords: 'Luces,LED' }),
+      row('p1', 'Luces LED Navideña', { opportunityType: 'PRODUCT' }),
+      row('p2', 'Luces LED Cobre', { opportunityType: 'PRODUCT' }),
+    ];
+    const { clusters } = await clusterOpportunities(rows, embedder, { now: Date.now() });
+    expect(clusters).toHaveLength(2);
+    const keyword = clusters.find((c) => c.memberIds.includes('k1'));
+    const product = clusters.find((c) => c.memberIds.includes('p1'));
+    expect(keyword?.memberIds.sort()).toEqual(['k1', 'k2']);
+    expect(product?.memberIds.sort()).toEqual(['p1', 'p2']);
+  });
+
   it('降级贪心聚类不会把无关标题并成一簇', () => {
     const groups = greedyTokenGroups(rows, 12);
     expect(groups.length).toBeGreaterThan(1);

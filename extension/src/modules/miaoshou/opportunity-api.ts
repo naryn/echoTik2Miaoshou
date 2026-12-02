@@ -4,7 +4,14 @@
  * 只做数据请求/解析，不含 DOM；content script 负责在 erp.91miaoshou.com 页面内调用。
  * 所有接口集中在 `MIAOSHOU_ENDPOINTS`，内部接口改版时只需改这里。
  */
-import type { OpportunityBrief, OpportunityItem, ShopProduct, SubmissionRecord } from '@/shared/types/opportunity';
+import type {
+  MiaoshouOpenApiConfig,
+  OpportunityBrief,
+  OpportunityItem,
+  ShopProduct,
+  SubmissionRecord,
+} from '@/shared/types/opportunity';
+import { buildMiaoshouSign } from './openapi-sign';
 import { normalizeTitle } from './opportunity-match';
 
 /** 接口基址（同源相对路径，避免硬编码域名） */
@@ -26,6 +33,10 @@ export type FetchLike = (url: string, init?: RequestInit) => Promise<FetchRespon
 /** 请求依赖（可注入，便于单测） */
 export interface ApiDeps {
   fetchImpl?: FetchLike;
+  /** OpenAPI 使用的 fetch（默认全局 fetch；测试可注入） */
+  openApiFetchImpl?: FetchLike;
+  /** 妙手开放平台配置；配置了 AppKey/AppSecret 时优先走 OpenAPI */
+  openApi?: MiaoshouOpenApiConfig;
   baseUrl?: string;
   timeoutMs?: number;
 }
@@ -41,6 +52,12 @@ export const MIAOSHOU_ENDPOINTS = {
   submissionRecords: '/platform/tiktok/item/opportunity/searchSubmissionRecordList',
   itemList: '/platform/tiktok/item/item/searchItemList',
   itemStatusCount: '/platform/tiktok/item/item/getItemStatusCntInfo',
+} as const;
+
+/** 开放平台接口路径（AppKey 鉴权；有对应能力时优先于内部接口） */
+export const MIAOSHOU_OPENAPI = {
+  shops: '/open/v1/product/shop/shop/get_shop_list',
+  categoryTree: '/open/v1/product/collect_box/tiktok/collect_box/get_category_tree_by_site',
 } as const;
 
 /** 妙手接口错误（code 统一为字符串，便于 UI 分流） */
@@ -77,7 +94,13 @@ export function parseEnvelope(raw: unknown): ApiEnvelope {
   const obj = raw as Record<string, unknown>;
   const result = typeof obj.result === 'string' ? obj.result : '';
   const code = obj.code as string | number | undefined;
-  const reason = typeof obj.reason === 'string' ? obj.reason : undefined;
+  // 内部接口用 reason，开放平台用 message
+  const reason =
+    typeof obj.reason === 'string'
+      ? obj.reason
+      : typeof obj.message === 'string'
+        ? obj.message
+        : undefined;
   if (result === 'success') return { ok: true, data: obj.data, code, reason };
   if (result === 'fail' || result === 'error') return { ok: false, data: obj.data, code, reason };
   // 没有 result 字段：有 data 或业务字段即视为成功
@@ -114,7 +137,7 @@ export function extractTotal(data: unknown): number | null {
 }
 
 /** 对象深层查找第一个数组字段并返回（用于店铺列表这类结构不固定的响应） */
-function findArray(obj: unknown, keys: string[], depth = 0): unknown[] | null {
+export function findArray(obj: unknown, keys: string[], depth = 0): unknown[] | null {
   if (depth > 4 || !obj || typeof obj !== 'object') return null;
   if (Array.isArray(obj)) return obj;
   const map = obj as Record<string, unknown>;
@@ -217,10 +240,143 @@ export interface MiaoshouShop {
   siteName: string;
 }
 
+/** 是否已配置开放平台 AppKey/AppSecret */
+export function openApiReady(deps: ApiDeps): boolean {
+  return Boolean(deps.openApi?.app_key?.trim() && deps.openApi?.app_secret?.trim());
+}
+
+/** OpenAPI 默认 fetch（扩展 background 带 host_permissions，不走页面桥） */
+function openApiFetch(deps: ApiDeps): FetchLike {
+  return (
+    deps.openApiFetchImpl ??
+    ((url, init) => globalThis.fetch(url, init) as unknown as Promise<FetchResponseLike>)
+  );
+}
+
 /**
- * 拉取当前账号可提报店铺
+ * 调用妙手开放平台：签名 + 超时 + 信封校验
+ * @param path 开放平台路径（/open/v1/...）
+ * @param body 请求体（无 body 传 undefined）
+ * @param deps 依赖（必须带 openApi 配置）
+ */
+async function miaoshouOpenApi<T>(
+  path: string,
+  body: Record<string, unknown> | undefined,
+  deps: ApiDeps,
+): Promise<T> {  const config = deps.openApi;
+  if (!config) throw new MiaoshouApiError('OPENAPI_NOT_CONFIGURED', '未配置妙手开放平台 AppKey');
+  const baseUrl = config.base_url.replace(/\/+$/, '');
+  const bodyJson = body === undefined ? '' : JSON.stringify(body);
+  const timestamp = String(Math.floor(Date.now() / 1000));
+  const sign = await buildMiaoshouSign({
+    path,
+    timestamp,
+    appKey: config.app_key,
+    appSecret: config.app_secret,
+    bodyJson,
+  });
+  const timeoutMs = deps.timeoutMs ?? config.timeout_ms ?? DEFAULT_TIMEOUT_MS;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  let res: FetchResponseLike;
+  try {
+    res = await openApiFetch(deps)(`${baseUrl}${path}`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-app-key': config.app_key,
+        'x-timestamp': timestamp,
+        'x-sign': sign,
+      },
+      body: bodyJson || undefined,
+      signal: controller.signal,
+    });
+  } catch (e) {
+    throw new MiaoshouApiError(
+      'OPENAPI_NETWORK',
+      e instanceof Error ? e.message : '开放平台请求失败',
+    );
+  } finally {
+    clearTimeout(timer);
+  }
+  let raw: unknown;
+  try {
+    raw = await res.json();
+  } catch {
+    throw new MiaoshouApiError('OPENAPI_BAD_JSON', `响应不是 JSON（HTTP ${res.status}）`);
+  }
+  const envelope = parseEnvelope(raw);
+  if (!envelope.ok) {
+    throw new MiaoshouApiError(
+      `OPENAPI_${String(envelope.code ?? 'FAIL')}`,
+      envelope.reason ?? '开放平台接口返回失败',
+    );
+  }
+  return (envelope.data ?? raw) as T;
+}
+
+/**
+ * 开放平台店铺 → 统一店铺结构；过滤已过期/禁用的授权
+ * @param row 原始店铺
+ * @param fallbackSite 请求站点
+ */
+function mapOpenApiShop(row: unknown, fallbackSite: string): MiaoshouShop | null {
+  if (!row || typeof row !== 'object') return null;
+  const r = row as Record<string, unknown>;
+  const shopId = Number(r.shopId);
+  if (!Number.isFinite(shopId) || shopId <= 0) return null;
+  const status = String(r.status ?? '').toLowerCase();
+  if (/expire|invalid|disable/.test(status)) return null;
+  const expireAt = Date.parse(String(r.gmtExpire ?? ''));
+  if (Number.isFinite(expireAt) && expireAt < Date.now()) return null;
+  return {
+    shopId,
+    shopName: String(r.platformShopName ?? r.shopNick ?? ''),
+    site: String(r.site ?? fallbackSite),
+    siteName: String(r.siteName ?? ''),
+  };
+}
+
+/**
+ * 开放平台拉取店铺（分页，pageSize 上限 100）
+ * @param deps 依赖（必须带 openApi 配置）
+ */
+async function fetchShopsViaOpenApi(deps: ApiDeps): Promise<MiaoshouShop[]> {
+  const site = deps.openApi?.site?.trim() || 'MX';
+  const pageSize = 100;
+  const out: MiaoshouShop[] = [];
+  const seen = new Set<number>();
+  for (let pageNo = 1; pageNo <= 10; pageNo += 1) {
+    const data = await miaoshouOpenApi<{ shopList?: unknown[] }>(
+      MIAOSHOU_OPENAPI.shops,
+      { platform: 'tiktok', site, pageNo, pageSize },
+      deps,
+    );
+    const list = Array.isArray(data?.shopList) ? data.shopList : [];
+    for (const row of list) {
+      const shop = mapOpenApiShop(row, site);
+      if (shop && !seen.has(shop.shopId)) {
+        seen.add(shop.shopId);
+        out.push(shop);
+      }
+    }
+    if (list.length < pageSize) break;
+  }
+  return out;
+}
+
+/**
+ * 拉取当前账号可提报店铺：配置了 AppKey 时优先走开放平台，失败回落页面桥
  */
 export async function fetchSupportShops(deps: ApiDeps = {}): Promise<MiaoshouShop[]> {
+  if (openApiReady(deps)) {
+    try {
+      return await fetchShopsViaOpenApi(deps);
+    } catch (e) {
+      // 无页面桥（如设置页测试）时把开放平台错误抛给调用方
+      if (!deps.fetchImpl) throw e;
+    }
+  }
   const data = await miaoshouApi<unknown>(MIAOSHOU_ENDPOINTS.shops, { method: 'GET' }, deps);
   const list = findArray(data, ['supportSubmitShopList', 'shopList', 'list']) ?? [];
   return list
@@ -334,6 +490,18 @@ export function resolveCategoryIds(nodes: FlatCategoryNode[], names: string[]): 
  * @param site 站点（MX / US ...）
  */
 export async function fetchCategoryNodes(site: string, deps: ApiDeps = {}): Promise<FlatCategoryNode[]> {
+  if (openApiReady(deps)) {
+    try {
+      const data = await miaoshouOpenApi<unknown>(
+        MIAOSHOU_OPENAPI.categoryTree,
+        { site },
+        deps,
+      );
+      return flattenCategoryTree(data);
+    } catch (e) {
+      if (!deps.fetchImpl) throw e;
+    }
+  }
   const data = await miaoshouApi<unknown>(
     MIAOSHOU_ENDPOINTS.categoryTree,
     { method: 'POST', form: { site } },
@@ -362,6 +530,20 @@ export interface OpportunityRow {
   recomInfo?: string;
   gmtOpportunityCreate?: string;
   hasSubmitOpportunity?: boolean;
+  /** 商机图片（产品商机用于市场快照） */
+  referenceImages?: string[];
+  /** 商机预估销量（字符串区间，如 `<100`） */
+  estMarketSalesVolume?: string;
+  /** 商机预估销售额（字符串区间） */
+  estMarketGmv?: string;
+  /** 商机标签文案（逗号分隔） */
+  tags?: string | null;
+  /** 商机标签码（热销/高潜力等分类依据） */
+  tagCodes?: string[];
+  /** 平台商品 ID（可能为空） */
+  externalProductId?: string | null;
+  /** 关联店铺 */
+  shopList?: Array<{ shopId?: number; platformShopId?: string; shopName?: string }>;
 }
 
 /**
@@ -377,6 +559,7 @@ export function normalizeOpportunityRow(row: OpportunityRow): OpportunityBrief {
     title: String(row.title ?? ''),
     keywords: String(row.queryWords ?? ''),
     site: String(row.site ?? ''),
+    opportunityType: row.opportunityType ? String(row.opportunityType) : undefined,
     cat,
     categoryLevel3: row.categoryIdLevel3 ? String(row.categoryIdLevel3) : undefined,
     searchVolume: row.searchVolume ?? '',

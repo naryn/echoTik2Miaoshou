@@ -7,16 +7,25 @@
  */
 import type {
   OpportunityBrief,
+  OpportunityWordCacheRecord,
+  OpportunityWordSubmission,
   ShopProduct,
   ShopSyncState,
   SubmissionLedgerRecord,
 } from '@/shared/types/opportunity';
 import { idbDelete, idbGet, idbGetAll, idbPut, idbPutAll, storageGet, storageSet } from '@/modules/storage';
 import { parseCount } from '@/modules/miaoshou/opportunity-priority';
+import { normalizeTitle } from '@/modules/miaoshou/opportunity-match';
 import { mergeShopProducts } from '@/modules/miaoshou/shop-products';
 
 /** 台账最多保留条数 */
 const LEDGER_LIMIT = 500;
+
+/** 商机词缓存窗口：2 天内提报过的词不再重复提报 */
+export const OPPORTUNITY_WORD_TTL_MS = 2 * 86_400_000;
+
+/** 商机词缓存最多保留条数（已通过的词不参与淘汰） */
+const WORD_CACHE_LIMIT = 1000;
 
 /**
  * 整店替换商品库：本次未返回的旧商品标记 deleted
@@ -101,26 +110,33 @@ interface ScoreCacheRecord {
   expire_at: number;
 }
 
-/** 分数缓存 TTL：7 天 */
-const SCORE_TTL_MS = 7 * 86_400_000;
+/** 高分缓存 TTL：7 天（同模型同提示词版本下稳定复用） */
+export const SCORE_TTL_HIGH_MS = 7 * 86_400_000;
+/** 中低分缓存 TTL：24 小时（避免把 60–75 分的旧判定冻结一周） */
+export const SCORE_TTL_LOW_MS = 86_400_000;
 
-/** 分数缓存键 */
-export function scoreCacheKey(opportunityId: string, productId: string): string {
-  return `${opportunityId}\u0000${productId}`;
+/**
+ * 分数缓存键：加入模型 + 提示词版本作用域，模型或规则变更后旧缓存自动失效
+ * @param scope 模型与提示词版本（如 `qwen3.8:27b-mlx|v7`）
+ */
+export function scoreCacheKey(opportunityId: string, productId: string, scope = ''): string {
+  return `${scope}\u0000${opportunityId}\u0000${productId}`;
 }
 
 /**
  * 读取分数缓存（过期视为不存在）
  * @param opportunityId 商机
  * @param productId 商品
+ * @param scope 模型与提示词版本
  */
 export async function readScoreCache(
   opportunityId: string,
   productId: string,
+  scope = '',
 ): Promise<ScoreCacheRecord | null> {
   const record = await idbGet<ScoreCacheRecord>(
     'llm_score_cache',
-    scoreCacheKey(opportunityId, productId),
+    scoreCacheKey(opportunityId, productId, scope),
   );
   if (!record || record.expire_at < Date.now()) return null;
   return record;
@@ -128,18 +144,21 @@ export async function readScoreCache(
 
 /**
  * 写入分数缓存
+ * @param options.scope 模型与提示词版本
+ * @param options.ttlMs 自定义 TTL（默认高分 7 天）
  */
 export async function writeScoreCache(
   opportunityId: string,
   productId: string,
   value: { score: number; evidence: string; reason: string },
+  options: { scope?: string; ttlMs?: number } = {},
 ): Promise<void> {
   const now = Date.now();
   await idbPut<ScoreCacheRecord>('llm_score_cache', {
-    id: scoreCacheKey(opportunityId, productId),
+    id: scoreCacheKey(opportunityId, productId, options.scope ?? ''),
     ...value,
     created_at: now,
-    expire_at: now + SCORE_TTL_MS,
+    expire_at: now + (options.ttlMs ?? SCORE_TTL_HIGH_MS),
   });
 }
 
@@ -221,6 +240,40 @@ export async function appendSubmissionLedger(record: SubmissionLedgerRecord): Pr
 }
 
 /**
+ * 合并远端对账结果到本地台账（不写 outbox）
+ *
+ * 远端记录是服务端的权威状态，但它没有本地商品标题与匹配分数，
+ * 因此已有记录只覆盖状态/原因，保留标题、分数与原始提报时间。
+ * @param records 对账后新增或状态变化的记录
+ */
+export async function mergeSubmissionLedger(records: SubmissionLedgerRecord[]): Promise<number> {
+  if (!records.length) return 0;
+  const list = await storageGet('opportunity_submissions');
+  const byId = new Map(list.map((item) => [item.id, item]));
+  for (const record of records) {
+    const prev = byId.get(record.id);
+    byId.set(
+      record.id,
+      prev
+        ? {
+            ...prev,
+            status: record.status,
+            reason: record.reason,
+            title: prev.title || record.title,
+            score: prev.score || record.score,
+            at: prev.at || record.at,
+          }
+        : record,
+    );
+  }
+  const next = [...byId.values()]
+    .sort((a, b) => b.at - a.at)
+    .slice(0, LEDGER_LIMIT);
+  await storageSet('opportunity_submissions', next);
+  return records.length;
+}
+
+/**
  * 读取本地台账里已提交过的 (商机, 商品) 集合
  * @param withinMs 只取最近 N 毫秒的记录（默认 24 小时）
  */
@@ -232,4 +285,69 @@ export async function recentSubmittedPairs(withinMs = 86_400_000): Promise<Set<s
       .filter((item) => !item.dry_run && item.at >= cutoff)
       .map((item) => `${item.opportunity_id}:${item.platform_item_id}`),
   );
+}
+
+/**
+ * 商机词归一化（与商品标题同一套规则：小写、去重音、压缩空白）
+ * 同一商机词可能对应不同商机 ID，按词判重才能避免重复占用提报额度。
+ * @param raw 商机标题
+ */
+export function normalizeOpportunityWord(raw: string): string {
+  return normalizeTitle(raw);
+}
+
+/**
+ * 写入商机词提报缓存：
+ * - 2 天内提报过的词标记为跳过
+ * - 提报通过（APPROVED）的词永久跳过
+ * 过期且未通过的记录会被清理，已通过的记录始终保留。
+ * @param records 本次提报记录
+ */
+export async function markOpportunityWords(
+  records: OpportunityWordSubmission[],
+): Promise<number> {
+  if (!records.length) return 0;
+  const list = await storageGet('opportunity_word_cache');
+  const byId = new Map(list.map((item) => [item.id, item]));
+  for (const record of records) {
+    const word = normalizeOpportunityWord(record.word);
+    if (!word) continue;
+    const id = `${record.shop_id}:${word}`;
+    const prev = byId.get(id);
+    const approved = prev?.approved || record.status === 'APPROVED';
+    byId.set(id, {
+      id,
+      shop_id: record.shop_id,
+      word,
+      title: record.title || prev?.title || '',
+      last_submitted_at: Math.max(prev?.last_submitted_at ?? 0, record.at),
+      approved,
+      approved_at: approved ? (prev?.approved_at ?? record.at) : null,
+    });
+  }
+  const cutoff = Date.now() - OPPORTUNITY_WORD_TTL_MS;
+  const all = [...byId.values()];
+  const approved = all.filter((item) => item.approved);
+  const recent = all
+    .filter((item) => !item.approved && item.last_submitted_at >= cutoff)
+    .sort((a, b) => b.last_submitted_at - a.last_submitted_at)
+    .slice(0, Math.max(0, WORD_CACHE_LIMIT - approved.length));
+  await storageSet('opportunity_word_cache', [...approved, ...recent]);
+  return records.length;
+}
+
+/**
+ * 读取某店铺需要跳过的商机词（2 天内提报过或已提报通过）
+ * @param shopId 店铺
+ * @param withinMs 提报时间窗口（默认 2 天）
+ */
+export async function skippedOpportunityWords(
+  shopId: number,
+  withinMs = OPPORTUNITY_WORD_TTL_MS,
+): Promise<string[]> {
+  const list = await storageGet('opportunity_word_cache');
+  const cutoff = Date.now() - withinMs;
+  return list
+    .filter((item) => item.shop_id === shopId && (item.approved || item.last_submitted_at >= cutoff))
+    .map((item) => item.word);
 }
