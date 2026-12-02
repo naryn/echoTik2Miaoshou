@@ -28,5 +28,8 @@ server/.key
 # 临时分享产物
 .trae-html-share-packages/
 
+# 短视频生成产物（配音/字幕/成片，体积大且可重生成）
+output/
+
 # 独立的定价网页仓库（含自身 .git），不纳入本仓库
 mx-pop-pricing-web/
